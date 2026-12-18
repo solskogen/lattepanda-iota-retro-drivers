@@ -145,6 +145,15 @@ typedef struct _wram_t
 } wram_t;
 
 #define BLIT_MAX_BUFS 3
+#define BLIT_MAX_RECTS 8
+
+typedef struct _blit_rect_t
+{
+	DWORD sx;
+	DWORD sy;
+	DWORD ex;
+	DWORD ey;
+} blit_rect_t;
 
 typedef struct _blit_t
 {
@@ -163,6 +172,8 @@ typedef struct _blit_t
 	DWORD src_sy;
 	DWORD src_ey;
 	DWORD num_changes;
+	blit_rect_t rects[BLIT_MAX_RECTS];
+	DWORD num_rects;
 } blit_t;
 
 #pragma pack(pop)

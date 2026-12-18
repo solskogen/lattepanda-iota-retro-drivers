@@ -95,27 +95,16 @@ void __stdcall async_thread_main(DWORD dwStartParam)
 		
 		if((LONG)(act - target_time) >= 0)
 		{
-			DWORD draw_time;
-
 			if(draw_callback)
 			{
 				draw_callback(blit);
 			}
-			
-			draw_time = *curtime - act;
-			
-			if(draw_time  > (screen_time/3))
+
+			target_time += screen_time;
+			if((LONG)(*curtime - target_time) > (LONG)screen_time)
 			{
-				DWORD act2 = *curtime;
-				
-				target_time = act2 - (act2%screen_time) + (screen_time*2);
+				target_time = *curtime + screen_time;
 			}
-			else
-			{
-				target_time = act + screen_time;
-			}
-			
-			//dbg_printf("dt: %d\n", draw_time);
 		}
 		{
 			LONG rem = (LONG)(target_time - *curtime);

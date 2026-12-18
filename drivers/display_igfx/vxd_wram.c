@@ -149,11 +149,11 @@ static void writepx24(blit_t *blit, DWORD x, DWORD y, DWORD px32)
 typedef DWORD (*readfn_h)(DWORD x, DWORD y);
 typedef void (*writefn_h)(blit_t *blit, DWORD x, DWORD y, DWORD px32);
 
-static DWORD swap_rb32(DWORD px32)
-{
-	return ((px32 & 0x0000FFUL) << 16) | (px32 & 0x00FF00UL) |
-	       ((px32 >> 16) & 0x0000FFUL) | (px32 & 0xFF000000UL);
-}
+#define SWAP_RB32(_px) ((((_px) & 0x0000FFUL) << 16) | ((_px) & 0x00FF00UL) | \
+	(((_px) >> 16) & 0x0000FFUL) | ((_px) & 0xFF000000UL))
+
+#define WRAM_ROW_BUF_PX 2048UL
+static DWORD wram_row_buf[WRAM_ROW_BUF_PX];
 
 static void copy_row32(DWORD *dst, const DWORD *src, DWORD cnt, DWORD swap_rb)
 {
@@ -166,7 +166,8 @@ static void copy_row32(DWORD *dst, const DWORD *src, DWORD cnt, DWORD swap_rb)
 		DWORD i;
 		for(i = 0; i < cnt; i++)
 		{
-			dst[i] = swap_rb32(src[i]);
+			DWORD p = src[i];
+			dst[i] = SWAP_RB32(p);
 		}
 	}
 }
@@ -180,8 +181,11 @@ void wram_blit(blit_t *blit)
 	LONG cursor_ex = wram->regs.s.cursor_x + wram->regs.s.cursor_w;
 	LONG cursor_ey = wram->regs.s.cursor_y + wram->regs.s.cursor_h;
 	DWORD scans = blit->dst_scans;
+	DWORD row_px;
 
+	if(blit->src_sx >= blit->src_ex || blit->src_sy >= blit->src_ey) return;
 	if(scans == 0) scans = 1;
+	row_px = blit->src_ex - blit->src_sx;
 
 	/* Fast scanline path: 32bpp -> 32bpp unscaled without gamma (typical GOP 1920x1080x32).
 	 * Honors arbitrary hardware BytesPerScanLine (blit->dst_pitch) and optional RGB swap.
@@ -193,7 +197,6 @@ void wram_blit(blit_t *blit)
 		BYTE *dst_base = blit->dst[0].px8;
 		DWORD src_pitch = wram->regs.s.pitch;
 		DWORD dst_pitch = blit->dst_pitch;
-		DWORD row_px = blit->src_ex - blit->src_sx;
 
 		for(y = blit->src_sy; y < blit->src_ey; y++)
 		{
@@ -231,7 +234,7 @@ void wram_blit(blit_t *blit)
 						DWORD val = src_row[idx];
 						val &= wram->cursor.andmask[cp];
 						val ^= wram->cursor.xormask[cp];
-						dst_row[idx] = blit->dst_rgb_swap ? swap_rb32(val) : val;
+						dst_row[idx] = blit->dst_rgb_swap ? SWAP_RB32(val) : val;
 					}
 					if(cx1 < blit->src_ex)
 					{
@@ -239,6 +242,109 @@ void wram_blit(blit_t *blit)
 						copy_row32(dst_row + right_off, src_row + right_off, blit->src_ex - cx1, blit->dst_rgb_swap);
 					}
 				}
+			}
+		}
+		return;
+	}
+
+	/* Fast row-buffered path into 32bpp WC VRAM (handles scaled 32bpp and 8/15/16bpp).
+	 * Converts and scales one full scanline in WB cache, then blasts sequential rows via rep movsd.
+	 */
+	if(blit->dst_mode == MODE_32 && !wram->regs.s.gamma_enable &&
+		((wram->regs.s.mode == MODE_32 && scans >= 2) ||
+		 wram->regs.s.mode == MODE_16 || wram->regs.s.mode == MODE_15 ||
+		 wram->regs.s.mode == MODE_8) &&
+		row_px <= WRAM_ROW_BUF_PX && scans <= (WRAM_ROW_BUF_PX / row_px))
+	{
+		BYTE *src_base = &(((BYTE*)wram)[wram->regs.s.fbstart]);
+		BYTE *dst_base = blit->dst[0].px8;
+		DWORD src_pitch = wram->regs.s.pitch;
+		DWORD dst_pitch = blit->dst_pitch;
+		DWORD src_mode = wram->regs.s.mode;
+		DWORD swap_rb = blit->dst_rgb_swap;
+		DWORD dst_row_bytes = row_px * scans * 4UL;
+		DWORD dst_x_off = (blit->dst_padx + blit->src_sx * scans) * 4UL;
+
+		for(y = blit->src_sy; y < blit->src_ey; y++)
+		{
+			BYTE *src_row = src_base + src_pitch * y;
+			DWORD *outp = wram_row_buf;
+			DWORD cur_row = (wram->regs.s.cursor_visible &&
+			                 (LONG)y >= wram->regs.s.cursor_y && (LONG)y < cursor_ey) ? 1UL : 0UL;
+			DWORD cur_row_off = cur_row ? ((DWORD)((LONG)y - wram->regs.s.cursor_y) * CURSOR_DMAX) : 0UL;
+			DWORD dy0;
+
+			if(src_mode == MODE_32)
+			{
+				const DWORD *s32 = (const DWORD *)src_row;
+				for(x = blit->src_sx; x < blit->src_ex; x++)
+				{
+					DWORD val = s32[x];
+					if(cur_row && (LONG)x >= wram->regs.s.cursor_x && (LONG)x < cursor_ex)
+					{
+						DWORD cp = cur_row_off + (DWORD)((LONG)x - wram->regs.s.cursor_x);
+						val &= wram->cursor.andmask[cp];
+						val ^= wram->cursor.xormask[cp];
+					}
+					if(swap_rb) val = SWAP_RB32(val);
+					for(sx = 0; sx < scans; sx++) *outp++ = val;
+				}
+			}
+			else if(src_mode == MODE_16)
+			{
+				const WORD *s16 = (const WORD *)src_row;
+				for(x = blit->src_sx; x < blit->src_ex; x++)
+				{
+					DWORD px16 = s16[x];
+					DWORD val = ((px16 & 0xF800UL) << 8) | ((px16 & 0x07E0UL) << 5) | ((px16 & 0x001FUL) << 3);
+					if(cur_row && (LONG)x >= wram->regs.s.cursor_x && (LONG)x < cursor_ex)
+					{
+						DWORD cp = cur_row_off + (DWORD)((LONG)x - wram->regs.s.cursor_x);
+						val &= wram->cursor.andmask[cp];
+						val ^= wram->cursor.xormask[cp];
+					}
+					if(swap_rb) val = SWAP_RB32(val);
+					for(sx = 0; sx < scans; sx++) *outp++ = val;
+				}
+			}
+			else if(src_mode == MODE_15)
+			{
+				const WORD *s15 = (const WORD *)src_row;
+				for(x = blit->src_sx; x < blit->src_ex; x++)
+				{
+					DWORD px15 = s15[x];
+					DWORD val = ((px15 & 0x7C00UL) << 9) | ((px15 & 0x03E0UL) << 6) | ((px15 & 0x001FUL) << 3);
+					if(cur_row && (LONG)x >= wram->regs.s.cursor_x && (LONG)x < cursor_ex)
+					{
+						DWORD cp = cur_row_off + (DWORD)((LONG)x - wram->regs.s.cursor_x);
+						val &= wram->cursor.andmask[cp];
+						val ^= wram->cursor.xormask[cp];
+					}
+					if(swap_rb) val = SWAP_RB32(val);
+					for(sx = 0; sx < scans; sx++) *outp++ = val;
+				}
+			}
+			else
+			{
+				const BYTE *s8 = src_row;
+				for(x = blit->src_sx; x < blit->src_ex; x++)
+				{
+					DWORD val = wram->palette[s8[x]].dw;
+					if(cur_row && (LONG)x >= wram->regs.s.cursor_x && (LONG)x < cursor_ex)
+					{
+						DWORD cp = cur_row_off + (DWORD)((LONG)x - wram->regs.s.cursor_x);
+						val &= wram->cursor.andmask[cp];
+						val ^= wram->cursor.xormask[cp];
+					}
+					if(swap_rb) val = SWAP_RB32(val);
+					for(sx = 0; sx < scans; sx++) *outp++ = val;
+				}
+			}
+
+			dy0 = blit->dst_pady + y * scans;
+			for(sy = 0; sy < scans; sy++)
+			{
+				memcpy(dst_base + dst_pitch * (dy0 + sy) + dst_x_off, wram_row_buf, dst_row_bytes);
 			}
 		}
 		return;
@@ -402,6 +508,11 @@ BOOL wram_swap(void *virtptr, blit_t *blit)
 			blit->src_sy = 0;
 			blit->src_ex = wram->regs.s.width;
 			blit->src_ey = wram->regs.s.height;
+			blit->num_rects = 1;
+			blit->rects[0].sx = 0;
+			blit->rects[0].sy = 0;
+			blit->rects[0].ex = wram->regs.s.width;
+			blit->rects[0].ey = wram->regs.s.height;
 		}
 		
 		return TRUE;
@@ -417,6 +528,11 @@ BOOL wram_swap(void *virtptr, blit_t *blit)
 
 void wram_changes(blit_t *blit, DWORD sx, DWORD sy, DWORD ex, DWORD ey)
 {
+	DWORD w = wram->regs.s.width;
+	DWORD h = wram->regs.s.height;
+	DWORD i;
+	DWORD merged = 0;
+
 	if(sx > ex)
 	{
 		SWAP_DW(sx, ex);
@@ -427,13 +543,15 @@ void wram_changes(blit_t *blit, DWORD sx, DWORD sy, DWORD ex, DWORD ey)
 		SWAP_DW(sy, ey);
 	}
 
+	if(sx >= w) sx = w ? (w - 1) : 0;
+	if(ex >  w) ex = w;
+	if(sy >= h) sy = h ? (h - 1) : 0;
+	if(ey >  h) ey = h;
+
+	if(sx >= ex || sy >= ey) return;
+
 	if(blit->num_changes == 0)
 	{
-		if(sx >= wram->regs.s.width)  sx = wram->regs.s.width-1;
-		if(ex >  wram->regs.s.width)  ex = wram->regs.s.width;
-		if(sy >= wram->regs.s.height) sy = wram->regs.s.height-1; 
-		if(ey >  wram->regs.s.height) ey = wram->regs.s.height;
-
 		blit->src_sx = sx;
 		blit->src_ex = ex;
 		blit->src_sy = sy;
@@ -441,14 +559,56 @@ void wram_changes(blit_t *blit, DWORD sx, DWORD sy, DWORD ex, DWORD ey)
 	}
 	else
 	{
-		if(ex > wram->regs.s.width)  ex = wram->regs.s.width;
-		if(ey > wram->regs.s.height) ey = wram->regs.s.height;
-
-		if(sx < blit->src_sx)	blit->src_sx = sx;
+		if(sx < blit->src_sx) blit->src_sx = sx;
 		if(sy < blit->src_sy) blit->src_sy = sy;
-		
 		if(ex > blit->src_ex) blit->src_ex = ex;
-		if(ey > blit->src_ey) blit->src_ey = ey;		
+		if(ey > blit->src_ey) blit->src_ey = ey;
 	}
+
+	if(blit->num_rects == 0)
+	{
+		blit->rects[0].sx = sx;
+		blit->rects[0].sy = sy;
+		blit->rects[0].ex = ex;
+		blit->rects[0].ey = ey;
+		blit->num_rects = 1;
+	}
+	else
+	{
+		for(i = 0; i < blit->num_rects; i++)
+		{
+			blit_rect_t *r = &blit->rects[i];
+			if(sx <= (r->ex + 16UL) && (ex + 16UL) >= r->sx &&
+			   sy <= (r->ey + 16UL) && (ey + 16UL) >= r->sy)
+			{
+				if(sx < r->sx) r->sx = sx;
+				if(sy < r->sy) r->sy = sy;
+				if(ex > r->ex) r->ex = ex;
+				if(ey > r->ey) r->ey = ey;
+				merged = 1;
+				break;
+			}
+		}
+		if(!merged)
+		{
+			if(blit->num_rects < BLIT_MAX_RECTS)
+			{
+				blit_rect_t *r = &blit->rects[blit->num_rects++];
+				r->sx = sx;
+				r->sy = sy;
+				r->ex = ex;
+				r->ey = ey;
+			}
+			else
+			{
+				blit->rects[0].sx = blit->src_sx;
+				blit->rects[0].sy = blit->src_sy;
+				blit->rects[0].ex = blit->src_ex;
+				blit->rects[0].ey = blit->src_ey;
+				blit->num_rects = 1;
+			}
+		}
+	}
+
 	blit->num_changes++;
 }

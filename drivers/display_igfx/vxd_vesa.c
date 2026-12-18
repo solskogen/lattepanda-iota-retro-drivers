@@ -777,6 +777,7 @@ BOOL VESA_init_hw()
 				vesa_valid  = TRUE;
 
 				wblit.num_changes = 0;
+				wblit.num_rects = 0;
 				timer_set = async_blit_init(&wblit, VESA_draw);
 				dbg_printf("timer = %d\n", timer_set);
 
@@ -1414,12 +1415,365 @@ static BOOL VESA_setmode_phy(DWORD w, DWORD h, DWORD bpp, DWORD rr_min, DWORD rr
 	return FALSE;
 }
 
+static void cpu_cpuid(DWORD leaf, DWORD *out_eax, DWORD *out_ebx, DWORD *out_ecx, DWORD *out_edx)
+{
+	DWORD r_eax = 0, r_ebx = 0, r_ecx = 0, r_edx = 0;
+	_asm
+	{
+		push eax
+		push ebx
+		push ecx
+		push edx
+		mov eax, [leaf]
+		xor ecx, ecx
+		cpuid
+		mov [r_eax], eax
+		mov [r_ebx], ebx
+		mov [r_ecx], ecx
+		mov [r_edx], edx
+		pop edx
+		pop ecx
+		pop ebx
+		pop eax
+	}
+	if(out_eax != NULL) *out_eax = r_eax;
+	if(out_ebx != NULL) *out_ebx = r_ebx;
+	if(out_ecx != NULL) *out_ecx = r_ecx;
+	if(out_edx != NULL) *out_edx = r_edx;
+}
+
+static void cpu_rdmsr(DWORD msr, DWORD *out_lo, DWORD *out_hi)
+{
+	DWORD lo = 0, hi = 0;
+	_asm
+	{
+		push eax
+		push ecx
+		push edx
+		mov ecx, [msr]
+		rdmsr
+		mov [lo], eax
+		mov [hi], edx
+		pop edx
+		pop ecx
+		pop eax
+	}
+	if(out_lo != NULL) *out_lo = lo;
+	if(out_hi != NULL) *out_hi = hi;
+}
+
+static void cpu_wrmsr(DWORD msr, DWORD lo, DWORD hi)
+{
+	_asm
+	{
+		push eax
+		push ecx
+		push edx
+		mov ecx, [msr]
+		mov eax, [lo]
+		mov edx, [hi]
+		wrmsr
+		pop edx
+		pop ecx
+		pop eax
+	}
+}
+
+#define MSR_IA32_MTRRCAP     0x000000FEUL
+#define MSR_IA32_MTRR_DEF    0x000002FFUL
+#define MSR_IA32_MTRR_BASE0  0x00000200UL
+#define MTRR_TYPE_UC         0UL
+#define MTRR_TYPE_WC         1UL
+#define MTRR_TYPE_WB         6UL
+#define MTRR_DEF_FE          (1UL << 10)
+#define MTRR_DEF_E           (1UL << 11)
+#define MTRR_MASK_VALID      (1UL << 11)
+
+typedef struct _mtrr_plan_t
+{
+	DWORD base[16];
+	DWORD size[16];
+	DWORD type[16];
+	DWORD count;
+	DWORD def_type;
+} mtrr_plan_t;
+
+static BOOL mtrr_append_range(DWORD start, DWORD end, DWORD type, mtrr_plan_t *p, DWORD max_cnt)
+{
+	DWORD cur = start;
+
+	if(start == end)
+	{
+		return TRUE;
+	}
+	if(end != 0UL && end < start)
+	{
+		return FALSE;
+	}
+	for(;;)
+	{
+		DWORD rem = (end == 0UL) ? (0UL - cur) : (end - cur);
+		DWORD blk = 0x80000000UL;
+		while(blk > rem || (cur & (blk - 1UL)) != 0UL)
+		{
+			blk >>= 1;
+		}
+		if(blk < 0x1000UL || p->count >= max_cnt)
+		{
+			return FALSE;
+		}
+		p->base[p->count] = cur;
+		p->size[p->count] = blk;
+		p->type[p->count] = type;
+		p->count++;
+		cur += blk;
+		if(end == 0UL)
+		{
+			if(cur == 0UL) break;
+		}
+		else if(cur >= end)
+		{
+			break;
+		}
+	}
+	return TRUE;
+}
+
+static BOOL rebios_mtrr_solve(DWORD tolud, DWORD fb_base, DWORD cov, DWORD var_cnt, mtrr_plan_t *best)
+{
+	DWORD fb_end;
+	DWORD align;
+	BOOL have_best = FALSE;
+	mtrr_plan_t cand;
+
+	if(cov < 0x1000UL || fb_base < tolud)
+	{
+		return FALSE;
+	}
+	if(fb_base > (0xFFFFFFFFUL - cov) && (fb_base + cov) != 0UL)
+	{
+		return FALSE;
+	}
+	fb_end = fb_base + cov;
+
+	/* Plan 1: Additive WB [0, tolud) + WC [fb_base, fb_end), DEF_TYPE = UC */
+	cand.count = 0;
+	cand.def_type = MTRR_TYPE_UC;
+	if(mtrr_append_range(0UL, tolud, MTRR_TYPE_WB, &cand, var_cnt) &&
+	   mtrr_append_range(fb_base, fb_end, MTRR_TYPE_WC, &cand, var_cnt))
+	{
+		*best = cand;
+		have_best = TRUE;
+	}
+
+	/* Plan 2: Additive WB [0, wb_top) + subtractive UC [tolud, wb_top) + WC [fb_base, fb_end), DEF_TYPE = UC */
+	for(align = 0x01000000UL; align <= 0x40000000UL; align <<= 1)
+	{
+		DWORD wb_top = (tolud + (align - 1UL)) & ~(align - 1UL);
+		if(wb_top > tolud && wb_top <= fb_base)
+		{
+			cand.count = 0;
+			cand.def_type = MTRR_TYPE_UC;
+			if(mtrr_append_range(0UL, wb_top, MTRR_TYPE_WB, &cand, var_cnt) &&
+			   mtrr_append_range(tolud, wb_top, MTRR_TYPE_UC, &cand, var_cnt) &&
+			   mtrr_append_range(fb_base, fb_end, MTRR_TYPE_WC, &cand, var_cnt))
+			{
+				if(!have_best || cand.count < best->count)
+				{
+					*best = cand;
+					have_best = TRUE;
+				}
+			}
+		}
+	}
+
+	/* Plan 3: Subtractive hole-splitting UC [tolud, fb_base) + WC [fb_base, fb_end) + UC [fb_end, 4 GiB), DEF_TYPE = WB */
+	cand.count = 0;
+	cand.def_type = MTRR_TYPE_WB;
+	if(mtrr_append_range(tolud, fb_base, MTRR_TYPE_UC, &cand, var_cnt) &&
+	   mtrr_append_range(fb_base, fb_end, MTRR_TYPE_WC, &cand, var_cnt) &&
+	   (fb_end == 0UL || mtrr_append_range(fb_end, 0UL, MTRR_TYPE_UC, &cand, var_cnt)))
+	{
+		if(!have_best || cand.count < best->count)
+		{
+			*best = cand;
+			have_best = TRUE;
+		}
+	}
+
+	return have_best;
+}
+
+static BOOL rebios_mtrr_set_wc(DWORD fb_base, DWORD fb_size, DWORD fb_min_size)
+{
+	DWORD eax = 0, ebx = 0, ecx = 0, edx = 0;
+	DWORD cap_lo = 0, cap_hi = 0;
+	DWORD def_lo = 0, def_hi = 0;
+	DWORD phys_bits = 36UL;
+	DWORD mask_hi;
+	DWORD found_mask_hi = 0UL;
+	BOOL have_mask_hi = FALSE;
+	DWORD var_cnt;
+	DWORD tolud = 0xFFFFFFFFUL;
+	BOOL fb_in_uc = FALSE;
+	DWORD full_cov;
+	DWORD chosen_cov = 0UL;
+	BOOL solved = FALSE;
+	mtrr_plan_t best;
+	DWORD irq_flags;
+	DWORD i;
+
+	if(fb_base <= 0x100000UL || (fb_base & 0xFFFUL) != 0UL || fb_size < 0x100000UL)
+	{
+		return FALSE;
+	}
+
+	cpu_cpuid(1UL, &eax, &ebx, &ecx, &edx);
+	if((edx & (1UL << 12)) == 0UL)
+	{
+		return FALSE;
+	}
+
+	cpu_cpuid(0x80000000UL, &eax, &ebx, &ecx, &edx);
+	if(eax >= 0x80000008UL)
+	{
+		cpu_cpuid(0x80000008UL, &eax, &ebx, &ecx, &edx);
+		if((eax & 0xFFUL) >= 32UL && (eax & 0xFFUL) <= 52UL)
+		{
+			phys_bits = eax & 0xFFUL;
+		}
+	}
+	mask_hi = (phys_bits > 32UL) ? ((1UL << (phys_bits - 32UL)) - 1UL) : 0UL;
+
+	cpu_rdmsr(MSR_IA32_MTRRCAP, &cap_lo, &cap_hi);
+	var_cnt = cap_lo & 0xFFUL;
+	if(var_cnt < 2UL || var_cnt > 16UL || (cap_lo & (1UL << 10)) == 0UL)
+	{
+		return FALSE;
+	}
+
+	cpu_rdmsr(MSR_IA32_MTRR_DEF, &def_lo, &def_hi);
+	if((def_lo & MTRR_DEF_E) == 0UL || (def_lo & 0xFFUL) != MTRR_TYPE_WB)
+	{
+		return FALSE;
+	}
+
+	for(i = 0; i < var_cnt; i++)
+	{
+		DWORD b_lo = 0, b_hi = 0, m_lo = 0, m_hi = 0;
+		DWORD r_base, r_size;
+
+		cpu_rdmsr(MSR_IA32_MTRR_BASE0 + i * 2UL, &b_lo, &b_hi);
+		cpu_rdmsr(MSR_IA32_MTRR_BASE0 + i * 2UL + 1UL, &m_lo, &m_hi);
+		if((m_lo & MTRR_MASK_VALID) == 0UL)
+		{
+			continue;
+		}
+		if(!have_mask_hi)
+		{
+			found_mask_hi = m_hi;
+			have_mask_hi = TRUE;
+		}
+		if(b_hi != 0UL || (b_lo & 0xFFUL) != MTRR_TYPE_UC)
+		{
+			return FALSE;
+		}
+		r_base = b_lo & 0xFFFFF000UL;
+		r_size = 0UL - (m_lo & 0xFFFFF000UL);
+		if(r_size == 0UL || (r_size & (r_size - 1UL)) != 0UL)
+		{
+			return FALSE;
+		}
+		if(r_base >= 0x10000000UL && r_base < tolud)
+		{
+			tolud = r_base;
+		}
+		if(fb_base >= r_base && (fb_base - r_base) < r_size)
+		{
+			fb_in_uc = TRUE;
+		}
+	}
+
+	if(have_mask_hi)
+	{
+		mask_hi = found_mask_hi;
+	}
+
+	if(!fb_in_uc || tolud == 0UL || tolud == 0xFFFFFFFFUL || fb_base < tolud)
+	{
+		return FALSE;
+	}
+
+	full_cov = fb_size & ~0xFFFUL;
+	if(rebios_mtrr_solve(tolud, fb_base, full_cov, var_cnt, &best))
+	{
+		chosen_cov = full_cov;
+		solved = TRUE;
+	}
+	if(!solved && fb_min_size > 0UL && fb_min_size <= 0xFFE00000UL)
+	{
+		DWORD cov2 = (fb_min_size + 0x1FFFFFUL) & ~0x1FFFFFUL;
+		if(cov2 > full_cov) cov2 = full_cov;
+		if(rebios_mtrr_solve(tolud, fb_base, cov2, var_cnt, &best))
+		{
+			chosen_cov = cov2;
+			solved = TRUE;
+		}
+	}
+	if(!solved && fb_min_size > 0UL && fb_min_size <= 0xFFF00000UL)
+	{
+		DWORD cov3 = (fb_min_size + 0xFFFFFUL) & ~0xFFFFFUL;
+		if(cov3 > full_cov) cov3 = full_cov;
+		if(rebios_mtrr_solve(tolud, fb_base, cov3, var_cnt, &best))
+		{
+			chosen_cov = cov3;
+			solved = TRUE;
+		}
+	}
+
+	if(!solved)
+	{
+		dbg_printf("ReBIOS MTRR WC solve failed: tolud=0x%lX fb=0x%lX size=0x%lX min=0x%lX\n",
+			tolud, fb_base, fb_size, fb_min_size);
+		return FALSE;
+	}
+
+	/* Apply atomically (fixed MTRRs preserved) */
+	irq_flags = vesa_irq_save();
+	cpu_wrmsr(MSR_IA32_MTRR_DEF, def_lo & ~MTRR_DEF_E, 0UL);
+	for(i = 0; i < var_cnt; i++)
+	{
+		if(i < best.count)
+		{
+			DWORD mask_lo = ((~(best.size[i] - 1UL)) & 0xFFFFF000UL) | MTRR_MASK_VALID;
+			cpu_wrmsr(MSR_IA32_MTRR_BASE0 + i * 2UL, best.base[i] | best.type[i], 0UL);
+			cpu_wrmsr(MSR_IA32_MTRR_BASE0 + i * 2UL + 1UL, mask_lo, mask_hi);
+		}
+		else
+		{
+			cpu_wrmsr(MSR_IA32_MTRR_BASE0 + i * 2UL + 1UL, 0UL, 0UL);
+			cpu_wrmsr(MSR_IA32_MTRR_BASE0 + i * 2UL, 0UL, 0UL);
+		}
+	}
+	cpu_wrmsr(MSR_IA32_MTRR_DEF, (def_lo & MTRR_DEF_FE) | MTRR_DEF_E | best.def_type, 0UL);
+	vesa_irq_restore(irq_flags);
+
+	dbg_printf("ReBIOS MTRR WC applied: tolud=0x%lX fb=0x%lX cov=0x%lX def=%lu entries=%lu\n",
+		tolud, fb_base, chosen_cov, best.def_type, best.count);
+	return TRUE;
+}
+
 static void mtrr_setup()
 {
 	if(conf_mtrr && !mttr_was_set)
 	{
 		if(vram_phy > 1*1024*1024 && (vram_phy & 0xFFFUL) == 0 && hda != NULL && hda->vram_size >= 0x1000UL)
 		{
+			if(rebios_detected && rebios_mtrr_set_wc(vram_phy, hda->vram_size, wblit.dst_pitch * wblit.dst_h))
+			{
+				mttr_was_set = TRUE;
+				return;
+			}
 			if(MTRR_GetVersion())
 			{
 				DWORD addr = vram_phy;
@@ -1621,14 +1975,30 @@ static void VESA_draw(blit_t *blit)
 
 	local_blit = *blit;
 	blit->num_changes = 0;
+	blit->num_rects = 0;
 	vesa_draw_busy = 1;
 	seq = swap_seq;
 	vesa_irq_restore(irq_flags);
 
 	if(local_blit.dst[1].flat.ptr == NULL && local_blit.dst[2].flat.ptr == NULL)
 	{
-		/* single buffer, write only changes */
-		wram_blit(&local_blit);
+		/* single buffer, write only dirty rects */
+		if(local_blit.num_rects > 0)
+		{
+			DWORD r;
+			for(r = 0; r < local_blit.num_rects; r++)
+			{
+				local_blit.src_sx = local_blit.rects[r].sx;
+				local_blit.src_sy = local_blit.rects[r].sy;
+				local_blit.src_ex = local_blit.rects[r].ex;
+				local_blit.src_ey = local_blit.rects[r].ey;
+				wram_blit(&local_blit);
+			}
+		}
+		else
+		{
+			wram_blit(&local_blit);
+		}
 	}
 	else if(local_blit.dst[2].flat.ptr == NULL)
 	{

@@ -44,46 +44,59 @@ THE SOFTWARE.
 /* some CRT */
 void memset(void *dst, int c, unsigned int size)
 {
+	unsigned int b;
 	unsigned int par;
-	unsigned int i;
 	unsigned int dw_count;
-	unsigned int dw_size;
-	
-	c &= 0xFF;
-	par = (c << 24) | (c << 16) | (c << 8) | c;
+	unsigned int tail;
+
+	b = (unsigned int)(c & 0xFF);
+	par = (b << 24) | (b << 16) | (b << 8) | b;
 	dw_count = size >> 2;
-	dw_size = size & 0xFFFFFFFCUL;
-	
-	for(i = 0; i < dw_count; i++)
+	tail = size & 3;
+
+	_asm
 	{
-		((unsigned int*)dst)[i] = par; 
-	}
-	
-	for(i = dw_size; i < size; i++)
-	{
-		((unsigned char*)dst)[i] = c; 
+		push edi
+		push ecx
+		push eax
+		cld
+		mov edi, [dst]
+		mov eax, [par]
+		mov ecx, [dw_count]
+		rep stosd
+		mov ecx, [tail]
+		rep stosb
+		pop eax
+		pop ecx
+		pop edi
 	}
 }
 
 void *memcpy(void *dst, const void *src, unsigned int size)
 {
 	unsigned int dw_count;
-	unsigned int dw_size;
-	unsigned int i;
-	
+	unsigned int tail;
+
 	dw_count = size >> 2;
-	dw_size = size & 0xFFFFFFFCUL;
-	
-	for(i = 0; i < dw_count; i++)
+	tail = size & 3;
+
+	_asm
 	{
-		((unsigned int*)dst)[i] = ((unsigned int*)src)[i];
+		push esi
+		push edi
+		push ecx
+		cld
+		mov edi, [dst]
+		mov esi, [src]
+		mov ecx, [dw_count]
+		rep movsd
+		mov ecx, [tail]
+		rep movsb
+		pop ecx
+		pop edi
+		pop esi
 	}
-	
-	for(i = dw_size; i < size; i++)
-	{
-		((unsigned char*)dst)[i] = ((unsigned char*)src)[i]; 
-	}
-	
+
 	return dst;
 }
 
