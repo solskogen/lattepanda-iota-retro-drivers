@@ -1,0 +1,28 @@
+; Win98 / 98SE PORTCLS.SYS Export Definitions
+; Used with i686-w64-mingw32-dlltool -k to build libportcls.a
+LIBRARY PORTCLS.SYS
+EXPORTS
+PcAddAdapterDevice@20
+PcCompleteIrp@12
+PcCompletePendingPropertyRequest@8
+PcDispatchIrp@8
+PcForwardIrpSynchronous@8
+PcGetDeviceProperty@20
+PcGetTimeInterval@8
+PcInitializeAdapterDriver@12
+PcNewDmaChannel@20
+PcNewInterruptSync@20
+PcNewMiniport@8
+PcNewPort@8
+PcNewRegistryKey@36
+PcNewResourceList@20
+PcNewResourceSublist@20
+PcNewServiceGroup@8
+PcRegisterAdapterPowerManagement@8
+PcRegisterIoTimeout@12
+PcRegisterPhysicalConnection@20
+PcRegisterPhysicalConnectionFromExternal@20
+PcRegisterPhysicalConnectionToExternal@20
+PcRegisterSubdevice@12
+PcRequestNewPowerState@8
+PcUnregisterIoTimeout@12

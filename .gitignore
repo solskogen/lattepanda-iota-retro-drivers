@@ -1,0 +1,8 @@
+build/
+dist/
+tests/qemu/build/
+third_party/
+*.o
+__pycache__/
+*.pyc
+docs/WORKSTREAM_CONTEXT.md

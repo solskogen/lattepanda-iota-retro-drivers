@@ -1,0 +1,55 @@
+; r8153_98.inf - Windows 98SE NDIS 5.0 WDM USB Driver for Realtek RTL8153 USB GbE
+
+[Version]
+Signature="$CHICAGO$"
+Class=Net
+ClassGUID={4d36e972-e325-11ce-bfc1-08002be10318}
+Provider=%Mfg%
+DriverVer=12/15/2026,1.1.0.0
+
+[DestinationDirs]
+R8153.CopyFiles=10,system32\drivers
+
+[SourceDisksNames]
+1=%DiskName%,,,
+
+[SourceDisksFiles]
+r8153_98.sys=1
+
+[Manufacturer]
+%Mfg%=RealtekUsb
+
+[RealtekUsb]
+%RTL8153.DeviceDesc%=R8153.ndi,USB\VID_0BDA&PID_8153
+
+[R8153.ndi]
+AddReg=R8153.ndi.reg,R8153.reg
+CopyFiles=R8153.CopyFiles
+
+[R8153.ndi.reg]
+HKR,,DevLoader,,"*ndis,*ntkern,*ndis"
+HKR,,DeviceVxDs,,r8153_98.sys
+HKR,,NTMPDriver,,r8153_98.sys
+HKR,,EnumPropPages,,"netdi.dll,EnumPropPages"
+HKR,Ndi,DeviceID,,"USB\VID_0BDA&PID_8153"
+HKR,Ndi\Interfaces,DefUpper,,"ndis3"
+HKR,Ndi\Interfaces,DefLower,,"ethernet"
+HKR,Ndi\Interfaces,UpperRange,,"ndis3"
+HKR,Ndi\Interfaces,LowerRange,,"ethernet"
+HKR,Ndi\Install,ndis3,,"R8153.ndis3"
+
+[R8153.ndis3]
+CopyFiles=R8153.CopyFiles
+
+[R8153.reg]
+HKR,NDIS,LogDriverName,,"r8153_98"
+HKR,NDIS,MajorNdisVersion,1,05
+HKR,NDIS,MinorNdisVersion,1,00
+
+[R8153.CopyFiles]
+r8153_98.sys
+
+[Strings]
+Mfg="LattePanda Iota Win98 Project (Realtek USB)"
+DiskName="LattePanda Iota Windows 98 Driver Disk"
+RTL8153.DeviceDesc="Realtek RTL8153 USB 10/100/1000 LAN (Win98)"

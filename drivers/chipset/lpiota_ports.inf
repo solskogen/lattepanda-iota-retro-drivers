@@ -1,0 +1,33 @@
+; lpiota_ports.inf - Windows 98 / 98SE COM port INF for the LattePanda Iota 16550A UART
+; Must be in the Ports class so the msports class installer assigns a COMx name.
+; Uses only inbox Win98 components (serial.vxd, serenum.vxd, serialui.dll).
+
+[Version]
+Signature="$CHICAGO$"
+Class=Ports
+ClassGUID={4D36E978-E325-11CE-BFC1-08002BE10318}
+Provider=%Mfg%
+DriverVer=12/14/2026,1.0.0.0
+
+[Manufacturer]
+%Mfg%=AcpiPorts
+
+[AcpiPorts]
+%ACPI\PNP0501.DeviceDesc%=ComPort,ACPI\PNP0501,*PNP0501
+
+[ComPort]
+AddReg=ComPort.AddReg
+
+[ComPort.AddReg]
+HKR,,DevLoader,,*VCOMM
+HKR,,Enumerator,,serenum.vxd
+HKR,,PortDriver,,serial.vxd
+HKR,,Contention,,*vcd
+HKR,,ConfigDialog,,serialui.dll
+HKR,,DCB,3,1C,00,00,00,80,25,00,00,11,33,00,00,00,00,0a,00,0a,00,08,00,00,11,13,00,00,00,00,00
+HKR,,PortSubClass,1,01
+HKR,,EnumPropPages,,"serialui.dll,EnumPropPages"
+
+[Strings]
+Mfg="LattePanda Iota Win98 Project (Serial Ports)"
+ACPI\PNP0501.DeviceDesc="LattePanda Iota 16550A Communications Port"

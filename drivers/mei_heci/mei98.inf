@@ -1,0 +1,39 @@
+; mei98.inf - Windows 98 / 98SE WDM Driver for Intel Alder Lake-N HECI / MEI
+
+[Version]
+Signature="$CHICAGO$"
+Class=System
+ClassGUID={4D36E97D-E325-11CE-BFC1-08002BE10318}
+Provider=%Mfg%
+DriverVer=12/14/2026,1.0.0.0
+
+[DestinationDirs]
+Mei.CopyFiles=10,system32\drivers
+
+[SourceDisksNames]
+1=%DiskName%,,,
+
+[SourceDisksFiles]
+mei98.sys=1
+
+[Manufacturer]
+%Mfg%=IntelMei
+
+[IntelMei]
+%PCI\VEN_8086&DEV_54E0.DeviceDesc%=Mei.Install,PCI\VEN_8086&DEV_54E0
+
+[Mei.Install]
+CopyFiles=Mei.CopyFiles
+AddReg=Mei.AddReg
+
+[Mei.CopyFiles]
+mei98.sys
+
+[Mei.AddReg]
+HKR,,DevLoader,,*NTKERN
+HKR,,NTMPDriver,,mei98.sys
+
+[Strings]
+Mfg="LattePanda Iota Win98 Project (Intel MEI)"
+DiskName="LattePanda Iota Windows 98 Driver Disk"
+PCI\VEN_8086&DEV_54E0.DeviceDesc="Intel Alder Lake-N PCH Management Engine Interface (HECI)"

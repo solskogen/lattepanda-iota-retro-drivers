@@ -1,0 +1,74 @@
+; hda98.inf - Windows 98 / 98SE WDM PortCls HD Audio Driver for LattePanda Iota
+; Hardware: Intel Alder Lake-N PCH HD Audio (8086:54C8) + Realtek ALC269VC (SUBSYS_1C6C1249)
+
+[Version]
+Signature="$CHICAGO$"
+Class=MEDIA
+ClassGUID={4d36e96c-e325-11ce-bfc1-08002be10318}
+LayoutFile=layout.inf, layout1.inf, layout2.inf
+Provider=%Mfg%
+DriverVer=12/14/2026,1.0.0.0
+
+[DestinationDirs]
+Hda.CopyFiles=10,system32\drivers
+
+[SourceDisksNames]
+222=%DiskName%,,,
+
+[SourceDisksFiles]
+hda98.sys=222
+
+[Manufacturer]
+%Mfg%=IntelHda
+
+[IntelHda]
+%HDA.DeviceDesc%=Hda.Install,PCI\VEN_8086&DEV_54C8&SUBSYS_1C6C1249
+%HDA.DeviceDesc%=Hda.Install,PCI\VEN_8086&DEV_54C8
+
+[Hda.Install]
+Include=ks.inf,wdmaudio.inf
+Needs=KS.Registration,WDMAUDIO.Registration
+CopyFiles=Hda.CopyFiles
+AddReg=Hda.AddReg
+
+[Hda.CopyFiles]
+hda98.sys
+
+[Hda.AddReg]
+HKR,,DevLoader,,"*ntkern,mmdevldr.vxd"
+HKR,,AssociatedFilters,,"wdmaud,swmidi,redbook"
+HKR,,Driver,,hda98.sys
+HKR,,NTMPDriver,,"hda98.sys"
+HKR,Drivers,SubClasses,,"wave,mixer"
+HKR,Drivers\wave\wdmaud.drv,Driver,,wdmaud.drv
+HKR,Drivers\mixer\wdmaud.drv,Driver,,wdmaud.drv
+HKR,Drivers\wave\wdmaud.drv,Description,,%HDA.DeviceDesc%
+HKR,Drivers\mixer\wdmaud.drv,Description,,%HDA.DeviceDesc%
+
+[Hda.Install.Interfaces]
+AddInterface={6994AD04-93EF-11D0-A3CC-00A0C9223196},"Wave",Hda.Interface.Wave
+AddInterface={65E8773E-8F56-11D0-A3B9-00A0C9223196},"Wave",Hda.Interface.Wave
+AddInterface={65E8773D-8F56-11D0-A3B9-00A0C9223196},"Wave",Hda.Interface.Wave
+AddInterface={6994AD04-93EF-11D0-A3CC-00A0C9223196},"Topology",Hda.Interface.Topo
+AddInterface={DDA54A40-1E4C-11D1-A050-405705C10000},"Topology",Hda.Interface.Topo
+
+[Hda.Interface.Wave]
+AddReg=Hda.Interface.Wave.AddReg
+
+[Hda.Interface.Wave.AddReg]
+HKR,,FriendlyName,,%HDA.WaveName%
+HKR,,CLSID,,{17CCA71B-ECD7-11D0-B908-00A0C9223196}
+
+[Hda.Interface.Topo]
+AddReg=Hda.Interface.Topo.AddReg
+
+[Hda.Interface.Topo.AddReg]
+HKR,,FriendlyName,,%HDA.TopoName%
+HKR,,CLSID,,{17CCA71B-ECD7-11D0-B908-00A0C9223196}
+
+[Strings]
+Mfg="LattePanda Iota Win98 Project (Intel HDA + Realtek ALC269VC)"
+DiskName="LattePanda Iota Windows 98 Driver Disk"
+HDA.DeviceDesc="Intel Alder Lake-N High Definition Audio (Realtek ALC269VC)"
+HDA.WaveName="LattePanda Iota HD Audio Wave"
+HDA.TopoName="LattePanda Iota HD Audio Mixer"

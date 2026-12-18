@@ -1,0 +1,80 @@
+; lpiota_usb_periph.inf - Windows 98 / 98SE USB Storage, Hubs & Billboard INF
+; Covers the remaining VID/PID-specific USB peripherals on this LattePanda Iota:
+;   090C:1000 Samsung Flash Drive FIT (BOT Mass Storage -> usbsto98.sys + usbmsc98.pdr)
+;   05E3:0761 Genesys Logic USB Storage (BOT Mass Storage -> usbsto98.sys + usbmsc98.pdr)
+;   05E3:0608, 0BDA:5412, 0BDA:5411 External USB Hubs -> NO_DRV (*CONFIGMG)
+;       External hubs are managed internally by the monolithic xhci98.sys bus stack;
+;       binding NO_DRV prevents Windows 98 usbhub.sys from attaching on top of them.
+;   0BDA:5418 Realtek USB Type-C Billboard Device -> NO_DRV (*CONFIGMG)
+;
+; Note on USB HID Mouse (1C4F:0034) & Keychron K7 Keyboard (05AC:024F):
+;   Intentionally NOT claimed here. Windows 98 inbox INPUT.INF binds them via the
+;   USB\Class_03&SubClass_01&Prot_01 and USB\Class_03&SubClass_01&Prot_02 compatible IDs
+;   emitted by xhci98.sys.
+
+[Version]
+Signature="$CHICAGO$"
+Class=USB
+ClassGUID={36FC9E60-C465-11CF-8056-444553540000}
+Provider=%Mfg%
+DriverVer=12/15/2026,1.0.0.0
+
+[DestinationDirs]
+UsbStor.CopyFiles=10,system32\drivers
+UsbStor.CopyPdr=12
+
+[SourceDisksNames]
+1=%DiskName%,,,
+
+[SourceDisksFiles]
+usbsto98.sys=1
+usbmsc98.pdr=1
+
+[Manufacturer]
+%Mfg%=UsbPeripherals
+
+[UsbPeripherals]
+%USB\VID_090C&PID_1000.DeviceDesc%=UsbStor.Install,USB\VID_090C&PID_1000
+%USB\VID_05E3&PID_0761.DeviceDesc%=UsbStor.Install,USB\VID_05E3&PID_0761
+%USB\VID_05E3&PID_0608.DeviceDesc%=NoDrvHub.Install,USB\VID_05E3&PID_0608
+%USB\VID_0BDA&PID_5412.DeviceDesc%=NoDrvHub.Install,USB\VID_0BDA&PID_5412
+%USB\VID_0BDA&PID_5411.DeviceDesc%=NoDrvHub.Install,USB\VID_0BDA&PID_5411
+%USB\Class_09.DeviceDesc%=NoDrvHub.Install,USB\Class_09
+%USB\VID_0BDA&PID_5418.DeviceDesc%=BillboardStub.Install,USB\VID_0BDA&PID_5418
+
+[UsbStor.Install]
+CopyFiles=UsbStor.CopyFiles,UsbStor.CopyPdr
+AddReg=UsbStor.AddReg
+
+[UsbStor.CopyFiles]
+usbsto98.sys
+
+[UsbStor.CopyPdr]
+usbmsc98.pdr
+
+[UsbStor.AddReg]
+HKR,,DevLoader,,*NTKERN
+HKR,,NTMPDriver,,usbsto98.sys
+
+[NoDrvHub.Install]
+AddReg=NoDrvHub.AddReg
+
+[NoDrvHub.AddReg]
+HKR,,DevLoader,,*CONFIGMG
+
+[BillboardStub.Install]
+AddReg=BillboardStub.AddReg
+
+[BillboardStub.AddReg]
+HKR,,DevLoader,,*CONFIGMG
+
+[Strings]
+Mfg="LattePanda Iota Win98 Project (USB)"
+DiskName="LattePanda Iota Windows 98 Driver Disk"
+USB\VID_090C&PID_1000.DeviceDesc="Samsung Flash Drive FIT (Win98 USB BOT + IOS PDR)"
+USB\VID_05E3&PID_0761.DeviceDesc="Genesys Logic USB Mass Storage (Win98 USB BOT + IOS PDR)"
+USB\VID_05E3&PID_0608.DeviceDesc="Genesys Logic USB 2.0 Hub (Managed by xhci98.sys)"
+USB\VID_0BDA&PID_5412.DeviceDesc="Realtek Generic USB 2.1 Hub 5412 (Managed by xhci98.sys)"
+USB\VID_0BDA&PID_5411.DeviceDesc="Realtek Generic USB 2.1 Hub 5411 (Managed by xhci98.sys)"
+USB\Class_09.DeviceDesc="USB Hub (Managed by xhci98.sys)"
+USB\VID_0BDA&PID_5418.DeviceDesc="Realtek USB Type-C Billboard Device"

@@ -1,0 +1,39 @@
+; gpioadl98.inf - Windows 98 / 98SE WDM Driver for Intel Alder Lake-N GPIO (INTC1057)
+
+[Version]
+Signature="$CHICAGO$"
+Class=System
+ClassGUID={4D36E97D-E325-11CE-BFC1-08002BE10318}
+Provider=%Mfg%
+DriverVer=12/14/2026,1.0.0.0
+
+[DestinationDirs]
+Gpio.CopyFiles=10,system32\drivers
+
+[SourceDisksNames]
+1=%DiskName%,,,
+
+[SourceDisksFiles]
+gpio98.sys=1
+
+[Manufacturer]
+%Mfg%=IntelGpio
+
+[IntelGpio]
+%ACPI\INTC1057.DeviceDesc%=Gpio.Install,ACPI\INTC1057
+
+[Gpio.Install]
+CopyFiles=Gpio.CopyFiles
+AddReg=Gpio.AddReg
+
+[Gpio.CopyFiles]
+gpio98.sys
+
+[Gpio.AddReg]
+HKR,,DevLoader,,*NTKERN
+HKR,,NTMPDriver,,gpio98.sys
+
+[Strings]
+Mfg="LattePanda Iota Win98 Project (Intel GPIO)"
+DiskName="LattePanda Iota Windows 98 Driver Disk"
+ACPI\INTC1057.DeviceDesc="Intel Alder Lake-N PCH GPIO Controller (INTC1057)"

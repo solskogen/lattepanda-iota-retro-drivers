@@ -1,0 +1,45 @@
+; xhci98.inf - Windows 98 / 98SE Monolithic WDM xHCI 1.2 USB Host Stack
+; Hardware: PCI\VEN_8086&DEV_54ED (Intel Alder Lake-N PCH USB 3.2 Gen 2x1 xHCI)
+
+[Version]
+Signature="$CHICAGO$"
+Class=USB
+ClassGUID={36FC9E60-C465-11CF-8056-444553540000}
+Provider=%Mfg%
+DriverVer=12/15/2026,2.0.0.0
+
+[DestinationDirs]
+Xhci.CopyFiles=10,system32\drivers
+
+[SourceDisksNames]
+1=%DiskName%,,,
+
+[SourceDisksFiles]
+xhci98.sys=1
+
+[Manufacturer]
+%Mfg%=IntelXhci
+
+[IntelXhci]
+%PCI\VEN_8086&DEV_54ED.DeviceDesc%=Xhci.Install,PCI\VEN_8086&DEV_54ED
+
+[Xhci.Install]
+CopyFiles=Xhci.CopyFiles
+AddReg=Xhci.AddReg
+
+[Xhci.CopyFiles]
+xhci98.sys
+
+[Xhci.AddReg]
+HKR,,DevLoader,,*NTKERN
+HKR,,NTMPDriver,,xhci98.sys
+; 00 = passive monitor mode (default, safe when booting C: from USB via BIOS/CSM
+;      legacy emulation).
+; 01 = monolithic xHCI host stack takeover: BIOS handoff + HCRST + direct
+;      root/hub enumeration + PDO creation (use ONLY when booting C: from internal eMMC).
+HKR,,EnableXhciTakeover,1,00
+
+[Strings]
+Mfg="LattePanda Iota Win98 Project (Intel xHCI)"
+DiskName="LattePanda Iota Windows 98 Driver Disk"
+PCI\VEN_8086&DEV_54ED.DeviceDesc="Intel Alder Lake-N PCH USB 3.2 xHCI Host Controller (Win98)"

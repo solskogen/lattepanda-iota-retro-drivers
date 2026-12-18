@@ -1,0 +1,39 @@
+; intelpmt98.inf - Windows 98 / 98SE WDM Driver for Intel Platform Monitoring Technology
+
+[Version]
+Signature="$CHICAGO$"
+Class=System
+ClassGUID={4D36E97D-E325-11CE-BFC1-08002BE10318}
+Provider=%Mfg%
+DriverVer=12/14/2026,1.0.0.0
+
+[DestinationDirs]
+Pmt.CopyFiles=10,system32\drivers
+
+[SourceDisksNames]
+1=%DiskName%,,,
+
+[SourceDisksFiles]
+ipmt98.sys=1
+
+[Manufacturer]
+%Mfg%=IntelPmt
+
+[IntelPmt]
+%PCI\VEN_8086&DEV_467D.DeviceDesc%=Pmt.Install,PCI\VEN_8086&DEV_467D
+
+[Pmt.Install]
+CopyFiles=Pmt.CopyFiles
+AddReg=Pmt.AddReg
+
+[Pmt.CopyFiles]
+ipmt98.sys
+
+[Pmt.AddReg]
+HKR,,DevLoader,,*NTKERN
+HKR,,NTMPDriver,,ipmt98.sys
+
+[Strings]
+Mfg="LattePanda Iota Win98 Project (Intel PMT)"
+DiskName="LattePanda Iota Windows 98 Driver Disk"
+PCI\VEN_8086&DEV_467D.DeviceDesc="Intel Alder Lake-N Platform Monitoring Technology (PMT/VSEC)"

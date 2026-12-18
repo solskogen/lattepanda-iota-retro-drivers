@@ -1,0 +1,39 @@
+; i801smb98.inf - Windows 98 / 98SE WDM Driver for Intel Alder Lake-N SMBus (i801)
+
+[Version]
+Signature="$CHICAGO$"
+Class=System
+ClassGUID={4D36E97D-E325-11CE-BFC1-08002BE10318}
+Provider=%Mfg%
+DriverVer=12/14/2026,1.0.0.0
+
+[DestinationDirs]
+Smb.CopyFiles=10,system32\drivers
+
+[SourceDisksNames]
+1=%DiskName%,,,
+
+[SourceDisksFiles]
+i801sm98.sys=1
+
+[Manufacturer]
+%Mfg%=IntelSmb
+
+[IntelSmb]
+%PCI\VEN_8086&DEV_54A3.DeviceDesc%=Smb.Install,PCI\VEN_8086&DEV_54A3
+
+[Smb.Install]
+CopyFiles=Smb.CopyFiles
+AddReg=Smb.AddReg
+
+[Smb.CopyFiles]
+i801sm98.sys
+
+[Smb.AddReg]
+HKR,,DevLoader,,*NTKERN
+HKR,,NTMPDriver,,i801sm98.sys
+
+[Strings]
+Mfg="LattePanda Iota Win98 Project (Intel i801 SMBus)"
+DiskName="LattePanda Iota Windows 98 Driver Disk"
+PCI\VEN_8086&DEV_54A3.DeviceDesc="Intel Alder Lake-N PCH SMBus Controller (i801)"
