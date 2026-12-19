@@ -73,7 +73,48 @@ PAYLOAD_MANIFEST = [
     ("gpio98.sys",                   "gpio98.sys",             GRP_PLATFORM, DEST_SYS_DRIVERS),
 ]
 
-HWID_TOKEN_RE = re.compile(r"(?:(?:PCI|USB|ACPI)\\[A-Z0-9&_]+|\*PNP[0-9A-F]{4})", re.IGNORECASE)
+PAYLOAD_MANIFEST_WIN2K = [
+    # Chipset / ACPI stubs (ordered FIRST so PCIe Root Port #7 8086:54BE enumerates bus 01)
+    ("lpiota_chipset2k.inf",         "lpiota_chipset2k.inf",   GRP_CHIPSET,  DEST_INF),
+    ("lpiota_acpi2k.inf",            "lpiota_acpi2k.inf",      GRP_CHIPSET,  DEST_INF),
+    # eMMC SDHCI (no floppy / txtsetup.oem)
+    ("emmc2k.inf",                   "emmc2k.inf",             GRP_EMMC,     DEST_INF),
+    ("emmc2k.sys",                   "emmc2k.sys",             GRP_EMMC,     DEST_SYS_DRIVERS),
+    # USB xHCI 1.2 + Boot BOT Mass Storage + Billboard stub
+    ("xhci2k.inf",                   "xhci2k.inf",             GRP_USB,      DEST_INF),
+    ("xhci2k.sys",                   "xhci2k.sys",             GRP_USB,      DEST_SYS_DRIVERS),
+    ("usbsto2k.inf",                 "usbsto2k.inf",           GRP_USB,      DEST_INF),
+    ("usbsto2k.sys",                 "usbsto2k.sys",           GRP_USB,      DEST_SYS_DRIVERS),
+    ("lpiota_usb_periph2k.inf",      "lpiota_usb_periph2k.inf", GRP_USB,     DEST_INF),
+    # Audio HDA + ALC269VC
+    ("hda2k.inf",                    "hda2k.inf",              GRP_AUDIO,    DEST_INF),
+    ("hda2k.sys",                    "hda2k.sys",              GRP_AUDIO,    DEST_SYS_DRIVERS),
+    # Display Video Miniport (pairs with inbox framebuf.dll)
+    ("igfx2k.inf",                   "igfx2k.inf",             GRP_DISPLAY,  DEST_INF),
+    ("igfx2k.sys",                   "igfx2k.sys",             GRP_DISPLAY,  DEST_SYS_DRIVERS),
+    # Networking (RTL8168h + RTL8153)
+    ("r8168_2k.inf",                 "r8168_2k.inf",           GRP_NET,      DEST_INF),
+    ("r8168_2k.sys",                 "r8168_2k.sys",           GRP_NET,      DEST_SYS_DRIVERS),
+    ("r8153_2k.inf",                 "r8153_2k.inf",           GRP_NET,      DEST_INF),
+    ("r8153_2k.sys",                 "r8153_2k.sys",           GRP_NET,      DEST_SYS_DRIVERS),
+    # Platform Buses & RP2040 CDC
+    ("rp2040cdc2k.inf",              "rp2040cdc2k.inf",        GRP_PLATFORM, DEST_INF),
+    ("rpcdc2k.sys",                  "rpcdc2k.sys",            GRP_PLATFORM, DEST_SYS_DRIVERS),
+    ("i2cdw2k.inf",                  "i2cdw2k.inf",            GRP_PLATFORM, DEST_INF),
+    ("i2cdw2k.sys",                  "i2cdw2k.sys",            GRP_PLATFORM, DEST_SYS_DRIVERS),
+    ("i801smb2k.inf",                "i801smb2k.inf",          GRP_PLATFORM, DEST_INF),
+    ("i801sm2k.sys",                 "i801sm2k.sys",           GRP_PLATFORM, DEST_SYS_DRIVERS),
+    ("spiint2k.inf",                 "spiint2k.inf",           GRP_PLATFORM, DEST_INF),
+    ("spiint2k.sys",                 "spiint2k.sys",           GRP_PLATFORM, DEST_SYS_DRIVERS),
+    ("mei2k.inf",                    "mei2k.inf",              GRP_PLATFORM, DEST_INF),
+    ("mei2k.sys",                    "mei2k.sys",              GRP_PLATFORM, DEST_SYS_DRIVERS),
+    ("intelpmt2k.inf",               "intelpmt2k.inf",         GRP_PLATFORM, DEST_INF),
+    ("ipmt2k.sys",                   "ipmt2k.sys",             GRP_PLATFORM, DEST_SYS_DRIVERS),
+    ("gpioadl2k.inf",                "gpioadl2k.inf",          GRP_PLATFORM, DEST_INF),
+    ("gpio2k.sys",                   "gpio2k.sys",             GRP_PLATFORM, DEST_SYS_DRIVERS),
+]
+
+HWID_TOKEN_RE = re.compile(r"(?:(?:PCI|USB|ACPI|LPUSBSTOR)\\[A-Z0-9&_]+|\*PNP[0-9A-F]{4})", re.IGNORECASE)
 
 
 def c_ident(name: str) -> str:
@@ -120,11 +161,19 @@ def extract_inf_hwids(inf_path: str) -> list[str]:
 
 
 def main() -> int:
-    if len(sys.argv) != 4:
-        print("Usage: pack_payload.py <dist_dir> <out_h> <out_c>", file=sys.stderr)
+    args = sys.argv[1:]
+    target_os = "win98"
+    if len(args) >= 2 and args[0] == "--os":
+        target_os = args[1].lower()
+        args = args[2:]
+    if len(args) != 3 or target_os not in ("win98", "win2k"):
+        print("Usage: pack_payload.py [--os win98|win2k] <dist_dir> <out_h> <out_c>", file=sys.stderr)
         return 1
 
-    dist_dir, out_h, out_c = sys.argv[1], sys.argv[2], sys.argv[3]
+    dist_dir, out_h, out_c = args[0], args[1], args[2]
+    manifest = PAYLOAD_MANIFEST_WIN2K if target_os == "win2k" else PAYLOAD_MANIFEST
+    hdr_name = os.path.basename(out_h)
+    guard = re.sub(r"[^A-Za-z0-9]", "_", hdr_name).upper()
     os.makedirs(os.path.dirname(os.path.abspath(out_h)), exist_ok=True)
     os.makedirs(os.path.dirname(os.path.abspath(out_c)), exist_ok=True)
 
@@ -133,7 +182,7 @@ def main() -> int:
     seen_hwids = set()
     total_bytes = 0
 
-    for rel_path, install_name, group_bit, dest_kind in PAYLOAD_MANIFEST:
+    for rel_path, install_name, group_bit, dest_kind in manifest:
         full_path = os.path.join(dist_dir, rel_path)
         if not os.path.isfile(full_path):
             print(f"pack_payload.py error: missing {full_path}", file=sys.stderr)
@@ -152,8 +201,8 @@ def main() -> int:
 
     h_lines = [
         "/* Auto-generated by installer/pack_payload.py — do not edit manually. */",
-        "#ifndef PAYLOAD_DATA_H",
-        "#define PAYLOAD_DATA_H",
+        f"#ifndef {guard}",
+        f"#define {guard}",
         "",
         "#define GRP_CHIPSET   (1u << 0)",
         "#define GRP_EMMC      (1u << 1)",
@@ -191,7 +240,7 @@ def main() -> int:
         "extern const PAYLOAD_ENTRY g_PayloadEntries[PAYLOAD_COUNT];",
         "extern const HWID_ENTRY    g_HwidEntries[HWID_COUNT];",
         "",
-        "#endif /* PAYLOAD_DATA_H */",
+        f"#endif /* {guard} */",
         "",
     ]
 
@@ -200,7 +249,7 @@ def main() -> int:
 
     c_lines = [
         "/* Auto-generated by installer/pack_payload.py — do not edit manually. */",
-        '#include "payload_data.h"',
+        f'#include "{hdr_name}"',
         "",
     ]
     for sym, install_name, _, _, raw in payload_rows:
@@ -228,7 +277,7 @@ def main() -> int:
     with open(out_c, "w", encoding="utf-8") as fc:
         fc.write("\n".join(c_lines))
 
-    print(f"pack_payload: packed {len(payload_rows)} files ({total_bytes} B), {len(hwid_rows)} HWIDs")
+    print(f"pack_payload ({target_os}): packed {len(payload_rows)} files ({total_bytes} B), {len(hwid_rows)} HWIDs")
     return 0
 
 

@@ -480,6 +480,9 @@ typedef struct _R8153_ADAPTER {
     KEVENT                                   WorkDoneEvent;
     NDIS_MINIPORT_TIMER                      LinkTimer;
     BOOLEAN                                  TimerActive;
+    volatile LONG                            TimerInFlight;
+    volatile BOOLEAN                         RxSubmitting;
+    volatile BOOLEAN                         IntrSubmitting;
 
     NDIS_SPIN_LOCK                           TxLock;
     R8153_TX_CTX                             TxSlots[R8153_TX_SLOTS];
@@ -1752,8 +1755,8 @@ static VOID NTAPI R8153WorkerRoutine(PVOID Context) {
         a->WorkPendingFlags = 0;
         if (!flags || !a->Running) {
             InterlockedExchange((PLONG)&a->WorkScheduled, 0);
-            KeSetEvent(&a->WorkDoneEvent, IO_NO_INCREMENT, FALSE);
             NdisReleaseSpinLock(&a->RxLock);
+            KeSetEvent(&a->WorkDoneEvent, IO_NO_INCREMENT, FALSE);
             break;
         }
         NdisReleaseSpinLock(&a->RxLock);
@@ -1847,7 +1850,11 @@ static VOID NTAPI R8153LinkTimerDpc(
     UNREFERENCED_PARAMETER(SystemSpecific3);
 
     if (a->Running) {
-        R8153ScheduleWork(a, R8153_WORK_LINK_CHG);
+        InterlockedIncrement((PLONG)&a->TimerInFlight);
+        if (a->Running) {
+            R8153ScheduleWork(a, R8153_WORK_LINK_CHG);
+        }
+        InterlockedDecrement((PLONG)&a->TimerInFlight);
     }
 }
 
@@ -1944,9 +1951,6 @@ static NTSTATUS NTAPI R8153IntrComplete(PDEVICE_OBJECT DevObj, PIRP Irp, PVOID C
 
     if (ref == 0) IoFreeIrp(Irp);
 
-    if (InterlockedDecrement(&a->PendingIrps) == 0 && !a->Running) {
-        KeSetEvent(&a->DrainEvent, IO_NO_INCREMENT, FALSE);
-    }
     if (resubmit) {
         if (syncDone) {
             R8153ScheduleWork(a, R8153_WORK_RESUBMIT_INTR);
@@ -1955,6 +1959,9 @@ static NTSTATUS NTAPI R8153IntrComplete(PDEVICE_OBJECT DevObj, PIRP Irp, PVOID C
         }
     } else if (needReset) {
         R8153ScheduleWork(a, R8153_WORK_RESET_INTR);
+    }
+    if (InterlockedDecrement(&a->PendingIrps) == 0 && !a->Running) {
+        KeSetEvent(&a->DrainEvent, IO_NO_INCREMENT, FALSE);
     }
     return STATUS_MORE_PROCESSING_REQUIRED;
 }
@@ -1966,6 +1973,18 @@ static VOID R8153SubmitIntr(PR8153_ADAPTER a) {
     if (!a->Running || !a->IntrInPipe) return;
     irp = IoAllocateIrp(a->NextDevice->StackSize, FALSE);
     if (!irp) return;
+
+    NdisAcquireSpinLock(&a->RxLock);
+    if (!a->Running || a->IntrIrp != NULL || a->IntrSubmitting) {
+        NdisReleaseSpinLock(&a->RxLock);
+        IoFreeIrp(irp);
+        return;
+    }
+    a->IntrSubmitting = TRUE;
+    a->IntrIrp = irp;
+    a->IntrIrpRef = 1;
+    InterlockedIncrement(&a->PendingIrps);
+    NdisReleaseSpinLock(&a->RxLock);
 
     NdisZeroMemory(&a->IntrUrb, sizeof(a->IntrUrb));
     a->IntrUrb.Hdr.Length = sizeof(a->IntrUrb);
@@ -1982,14 +2001,7 @@ static VOID R8153SubmitIntr(PR8153_ADAPTER a) {
     IoSetCompletionRoutine(irp, R8153IntrComplete, a, TRUE, TRUE, TRUE);
 
     NdisAcquireSpinLock(&a->RxLock);
-    if (!a->Running || a->IntrIrp != NULL) {
-        NdisReleaseSpinLock(&a->RxLock);
-        IoFreeIrp(irp);
-        return;
-    }
-    a->IntrIrp = irp;
-    a->IntrIrpRef = 1;
-    InterlockedIncrement(&a->PendingIrps);
+    a->IntrSubmitting = FALSE;
     NdisReleaseSpinLock(&a->RxLock);
 
     IoCallDriver(a->NextDevice, irp);
@@ -2013,6 +2025,14 @@ static NTSTATUS NTAPI R8153RxComplete(PDEVICE_OBJECT DevObj, PIRP Irp, PVOID Con
         BOOLEAN indicated = FALSE;
         a->RxConsecErrors = 0;
         if (a->InitComplete && a->Running) {
+#ifdef WIN2K
+            KIRQL rxOldIrql = KeGetCurrentIrql();
+            BOOLEAN raised = FALSE;
+            if (rxOldIrql < DISPATCH_LEVEL) {
+                rxOldIrql = KfRaiseIrql(DISPATCH_LEVEL);
+                raised = TRUE;
+            }
+#endif
             while (off + sizeof(RTL8153_RX_DESC) <= totalBytes) {
                 RTL8153_RX_DESC *desc = (RTL8153_RX_DESC *)(a->RxBuf + off);
                 ULONG pktLen = desc->Opts1 & RX_LEN_MASK;
@@ -2029,10 +2049,10 @@ static NTSTATUS NTAPI R8153RxComplete(PDEVICE_OBJECT DevObj, PIRP Irp, PVOID Con
                         NdisMEthIndicateReceive(a->AdapterHandle, (NDIS_HANDLE)&rx,
                             (PCHAR)frame, ETH_HDR_LEN,
                             (PCHAR)rx.Data, rx.Length, rx.Length);
-                        a->RxOk++;
+                        InterlockedIncrement((PLONG)&a->RxOk);
                         indicated = TRUE;
                     } else if (payloadLen > 1514u) {
-                        a->RxErr++;
+                        InterlockedIncrement((PLONG)&a->RxErr);
                     }
                 }
                 off += sizeof(RTL8153_RX_DESC) + pktLen;
@@ -2041,9 +2061,14 @@ static NTSTATUS NTAPI R8153RxComplete(PDEVICE_OBJECT DevObj, PIRP Irp, PVOID Con
             if (indicated) {
                 NdisMEthIndicateReceiveComplete(a->AdapterHandle);
             }
+#ifdef WIN2K
+            if (raised) {
+                KfLowerIrql(rxOldIrql);
+            }
+#endif
         }
     } else {
-        a->RxErr++;
+        InterlockedIncrement((PLONG)&a->RxErr);
         if (status != STATUS_CANCELLED) {
             a->RxConsecErrors++;
             if (status == STATUS_DEVICE_NOT_CONNECTED || status == STATUS_NO_SUCH_DEVICE ||
@@ -2063,9 +2088,6 @@ static NTSTATUS NTAPI R8153RxComplete(PDEVICE_OBJECT DevObj, PIRP Irp, PVOID Con
 
     if (ref == 0) IoFreeIrp(Irp);
 
-    if (InterlockedDecrement(&a->PendingIrps) == 0 && !a->Running) {
-        KeSetEvent(&a->DrainEvent, IO_NO_INCREMENT, FALSE);
-    }
     if (resubmit) {
         if (syncDone) {
             R8153ScheduleWork(a, R8153_WORK_RESUBMIT_RX);
@@ -2074,6 +2096,9 @@ static NTSTATUS NTAPI R8153RxComplete(PDEVICE_OBJECT DevObj, PIRP Irp, PVOID Con
         }
     } else if (needReset) {
         R8153ScheduleWork(a, R8153_WORK_RESET_RX);
+    }
+    if (InterlockedDecrement(&a->PendingIrps) == 0 && !a->Running) {
+        KeSetEvent(&a->DrainEvent, IO_NO_INCREMENT, FALSE);
     }
     return STATUS_MORE_PROCESSING_REQUIRED;
 }
@@ -2085,6 +2110,18 @@ static VOID R8153SubmitRx(PR8153_ADAPTER a) {
     if (!a->Running) return;
     irp = IoAllocateIrp(a->NextDevice->StackSize, FALSE);
     if (!irp) return;
+
+    NdisAcquireSpinLock(&a->RxLock);
+    if (!a->Running || a->RxIrp != NULL || a->RxSubmitting) {
+        NdisReleaseSpinLock(&a->RxLock);
+        IoFreeIrp(irp);
+        return;
+    }
+    a->RxSubmitting = TRUE;
+    a->RxIrp = irp;
+    a->RxIrpRef = 1;
+    InterlockedIncrement(&a->PendingIrps);
+    NdisReleaseSpinLock(&a->RxLock);
 
     NdisZeroMemory(&a->RxUrb, sizeof(a->RxUrb));
     a->RxUrb.Hdr.Length = sizeof(a->RxUrb);
@@ -2101,14 +2138,7 @@ static VOID R8153SubmitRx(PR8153_ADAPTER a) {
     IoSetCompletionRoutine(irp, R8153RxComplete, a, TRUE, TRUE, TRUE);
 
     NdisAcquireSpinLock(&a->RxLock);
-    if (!a->Running || a->RxIrp != NULL) {
-        NdisReleaseSpinLock(&a->RxLock);
-        IoFreeIrp(irp);
-        return;
-    }
-    a->RxIrp = irp;
-    a->RxIrpRef = 1;
-    InterlockedIncrement(&a->PendingIrps);
+    a->RxSubmitting = FALSE;
     NdisReleaseSpinLock(&a->RxLock);
 
     IoCallDriver(a->NextDevice, irp);
@@ -2137,14 +2167,11 @@ static NTSTATUS NTAPI R8153TxComplete(PDEVICE_OBJECT DevObj, PIRP Irp, PVOID Con
 
     if (ref == 0) IoFreeIrp(Irp);
 
-    if (ndisSt == NDIS_STATUS_SUCCESS) a->TxOk++;
-    else a->TxErr++;
+    if (ndisSt == NDIS_STATUS_SUCCESS) InterlockedIncrement((PLONG)&a->TxOk);
+    else InterlockedIncrement((PLONG)&a->TxErr);
 
     NdisMSendComplete(a->AdapterHandle, pkt, ndisSt);
 
-    if (InterlockedDecrement(&a->PendingIrps) == 0 && !a->Running) {
-        KeSetEvent(&a->DrainEvent, IO_NO_INCREMENT, FALSE);
-    }
     if (!NT_SUCCESS(status) && a->Running && !a->DeviceGone) {
         if (status == STATUS_DEVICE_NOT_CONNECTED || status == STATUS_NO_SUCH_DEVICE ||
             urbSt == USBD_STATUS_DEVICE_GONE) {
@@ -2163,6 +2190,9 @@ static NTSTATUS NTAPI R8153TxComplete(PDEVICE_OBJECT DevObj, PIRP Irp, PVOID Con
         } else {
             R8153PumpTx(a);
         }
+    }
+    if (InterlockedDecrement(&a->PendingIrps) == 0 && !a->Running) {
+        KeSetEvent(&a->DrainEvent, IO_NO_INCREMENT, FALSE);
     }
     return STATUS_MORE_PROCESSING_REQUIRED;
 }
@@ -2508,8 +2538,8 @@ static VOID NTAPI R8153Halt(NDIS_HANDLE Ctx) {
         BOOLEAN cancelled = FALSE;
         NdisMCancelTimer(&a->LinkTimer, &cancelled);
         a->TimerActive = FALSE;
-        if (!cancelled) {
-            NdisMSleep(10000);
+        while (a->TimerInFlight != 0) {
+            NdisMSleep(1000u);
         }
     }
 
@@ -2598,7 +2628,13 @@ static NDIS_STATUS NTAPI R8153Initialize(
     KeInitializeEvent(&a->WorkDoneEvent, NotificationEvent, TRUE);
 
     /* NDIS-WDM miniports must be deserialized */
+#ifdef WIN2K
+    NdisMSetAttributesEx(AdapterHandle, a, 0,
+                         NDIS_ATTRIBUTE_DESERIALIZE | NDIS_ATTRIBUTE_SURPRISE_REMOVE_OK,
+                         NdisInterfaceInternal);
+#else
     NdisMSetAttributesEx(AdapterHandle, a, 0, NDIS_ATTRIBUTE_DESERIALIZE, NdisInterfaceInternal);
+#endif
     NdisMGetDeviceProperty(AdapterHandle, &a->Pdo, NULL, &a->NextDevice, NULL, NULL);
     if (!a->NextDevice || !NT_SUCCESS(R8153ConfigureUsb(a))) {
         NDIS_STATUS err = a->NextDevice ? NDIS_STATUS_FAILURE : NDIS_STATUS_ADAPTER_NOT_FOUND;

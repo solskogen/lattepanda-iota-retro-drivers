@@ -1,0 +1,58 @@
+; r8153_2k.inf - Windows 2000 SP4 NDIS 5.0 Miniport Driver for Realtek RTL8153 USB GbE
+; Hardware: USB\VID_0BDA&PID_8153 (and RTL8152/RTL8156 family)
+
+[Version]
+Signature="$WINDOWS NT$"
+Class=Net
+ClassGUID={4D36E972-E325-11CE-BFC1-08002BE10318}
+Provider=%Mfg%
+DriverVer=12/19/2026,5.1.0.0
+
+[DestinationDirs]
+DefaultDestDir=12
+R8153.CopyFiles=12
+
+[SourceDisksNames]
+1=%DiskName%,,,
+
+[SourceDisksFiles]
+r8153_2k.sys=1
+
+[Manufacturer]
+%Mfg%=Realtek
+
+[Realtek]
+%RTL8153.DeviceDesc%=R8153.ndi, USB\VID_0BDA&PID_8153
+%RTL8152.DeviceDesc%=R8153.ndi, USB\VID_0BDA&PID_8152
+%RTL8156.DeviceDesc%=R8153.ndi, USB\VID_0BDA&PID_8156
+
+[R8153.ndi]
+Characteristics=0x84
+BusType=15
+AddReg=R8153.ndi.reg
+CopyFiles=R8153.CopyFiles
+
+[R8153.ndi.reg]
+HKR,Ndi,Service,0,"r8153_2k"
+HKR,Ndi\Interfaces,UpperRange,0,"ndis5"
+HKR,Ndi\Interfaces,LowerRange,0,"ethernet"
+
+[R8153.CopyFiles]
+r8153_2k.sys,,,2
+
+[R8153.ndi.Services]
+AddService=r8153_2k,2,R8153.Service
+
+[R8153.Service]
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%12%\r8153_2k.sys
+LoadOrderGroup=NDIS
+
+[Strings]
+Mfg="LattePanda Iota Win2k Project (Realtek RTL8153)"
+DiskName="LattePanda Iota Windows 2000 Driver Disk"
+RTL8153.DeviceDesc="Realtek USB GbE Family Controller (RTL8153, Win2k)"
+RTL8152.DeviceDesc="Realtek USB FE Family Controller (RTL8152, Win2k)"
+RTL8156.DeviceDesc="Realtek USB 2.5GbE Family Controller (RTL8156, Win2k)"

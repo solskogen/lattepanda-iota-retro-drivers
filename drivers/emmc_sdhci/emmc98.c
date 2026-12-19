@@ -39,6 +39,7 @@
 #define ASC_NO_ASC                  0x00u
 #define ASC_LBA_OUT_OF_RANGE        0x21u
 #define ASC_INVALID_COMMAND         0x20u
+#define ASC_INVALID_CDB_FIELD       0x24u
 #define ASC_LUN_NOT_READY           0x04u
 
 typedef struct _EMMC_DEV_EXT {
@@ -60,7 +61,12 @@ typedef struct _EMMC_DEV_EXT {
     BOOLEAN             ErrPending;     /* EmmcErrorTimer is scheduled; watchdog must not replace it */
 
     sdhci_sg_entry_t    SgBuf[EMMC_ADMA_DESCS];
+#ifndef WIN2K
     UCHAR               MapPhysThunk[32];
+#else
+    ULONG               BusNumber;
+    ULONG               SlotNumber;
+#endif
 } EMMC_DEV_EXT, *PEMMC_DEV_EXT;
 
 static VOID EmmcSetSense(PEMMC_DEV_EXT e, UCHAR key, UCHAR asc, UCHAR ascq) {
@@ -166,9 +172,10 @@ static BOOLEAN EmmcBuildSgList(
 }
 
 /* =========================================================================
- * Windows 98 SCSI Miniport Callbacks
+ * SCSI Miniport Callbacks (shared Win98 / Win2000)
  * ========================================================================= */
 
+#ifndef WIN2K
 typedef ULONG (__cdecl *PFN_VMM_MAP_PHYS)(ULONG PhysAddr, ULONG nBytes, ULONG flags);
 
 static PVOID EmmcMapPhysLinear(PEMMC_DEV_EXT e, ULONG physAddr, ULONG numBytes) {
@@ -192,6 +199,7 @@ static PVOID EmmcMapPhysLinear(PEMMC_DEV_EXT e, ULONG physAddr, ULONG numBytes) 
     }
     return (PVOID)(ULONG_PTR)lin;
 }
+#endif
 
 static ULONG NTAPI HwFindAdapter(
     PVOID HwDeviceExtension,
@@ -235,6 +243,10 @@ static ULONG NTAPI HwFindAdapter(
     if (range->RangeInMemory && range->RangeStart.HighPart != 0) {
         return SP_RETURN_ERROR; /* 64-bit BAR placed above 4 GiB */
     }
+#ifdef WIN2K
+    e->BusNumber = ConfigInfo->SystemIoBusNumber;
+    e->SlotNumber = ConfigInfo->SlotNumber;
+#else
     if (range->RangeInMemory &&
         range->RangeStart.HighPart == 0 &&
         (ULONG_PTR)e->MmioBase == (ULONG_PTR)range->RangeStart.LowPart &&
@@ -246,6 +258,7 @@ static ULONG NTAPI HwFindAdapter(
         }
         e->MmioBase = mapped;
     }
+#endif
 
     /* Ensure PCI Memory Space, Bus Master, and INTx are enabled (offset 4 = pciHdr[2]) */
     if (ScsiPortGetBusData(HwDeviceExtension,
@@ -605,6 +618,10 @@ static BOOLEAN NTAPI HwStartIo(PVOID HwDeviceExtension, PSCSI_REQUEST_BLOCK Srb)
                 (void)sdhci_flush_cache(&e->Host);
             }
             Srb->SrbStatus = SRB_STATUS_SUCCESS;
+        } else if (Srb->Function == SRB_FUNCTION_RESET_DEVICE ||
+                   Srb->Function == SRB_FUNCTION_RESET_LOGICAL_UNIT) {
+            EmmcResetControllerState(e);
+            Srb->SrbStatus = SRB_STATUS_SUCCESS;
         } else {
             Srb->SrbStatus = SRB_STATUS_INVALID_REQUEST;
         }
@@ -628,6 +645,12 @@ static BOOLEAN NTAPI HwStartIo(PVOID HwDeviceExtension, PSCSI_REQUEST_BLOCK Srb)
             'A','l','d','e','r','L','a','k','e','-','N',' ','e','M','M','C',
             '2','.','0',' '
         };
+        /* Reject EVPD / CmdDt queries cleanly for Win2k disk.sys / mountmgr */
+        if ((Srb->Cdb[1] & 0x03u) != 0u) {
+            status = SRB_STATUS_ERROR;
+            EmmcSetSense(e, SENSE_ILLEGAL_REQUEST, ASC_INVALID_CDB_FIELD, 0u);
+            break;
+        }
         if (Srb->DataBuffer && Srb->DataTransferLength > 0) {
             ULONG n = Srb->DataTransferLength < sizeof(inq) ? Srb->DataTransferLength : sizeof(inq);
             ScsiPortMoveMemory(Srb->DataBuffer, (PVOID)inq, n);
@@ -752,6 +775,56 @@ static BOOLEAN NTAPI HwStartIo(PVOID HwDeviceExtension, PSCSI_REQUEST_BLOCK Srb)
     return TRUE;
 }
 
+#ifdef WIN2K
+static SCSI_ADAPTER_CONTROL_STATUS NTAPI EmmcAdapterControl(
+    PVOID HwDeviceExtension,
+    SCSI_ADAPTER_CONTROL_TYPE ControlType,
+    PVOID Parameters)
+{
+    PEMMC_DEV_EXT e = (PEMMC_DEV_EXT)HwDeviceExtension;
+
+    switch (ControlType) {
+    case ScsiQuerySupportedControlTypes: {
+        PSCSI_SUPPORTED_CONTROL_TYPE_LIST list = (PSCSI_SUPPORTED_CONTROL_TYPE_LIST)Parameters;
+        if (!list) return ScsiAdapterControlUnsuccessful;
+        if (list->MaxControlType > (ULONG)ScsiQuerySupportedControlTypes)
+            list->SupportedTypeList[ScsiQuerySupportedControlTypes] = TRUE;
+        if (list->MaxControlType > (ULONG)ScsiStopAdapter)
+            list->SupportedTypeList[ScsiStopAdapter] = TRUE;
+        if (list->MaxControlType > (ULONG)ScsiRestartAdapter)
+            list->SupportedTypeList[ScsiRestartAdapter] = TRUE;
+        return ScsiAdapterControlSuccess;
+    }
+    case ScsiStopAdapter:
+        sdhci_abort_async(&e->Host);
+        if (e->Host.card_ready) {
+            (void)sdhci_flush_cache(&e->Host);
+        }
+        e->ActiveSrb = NULL;
+        e->ErrPending = FALSE;
+        e->PioMode = FALSE;
+        return ScsiAdapterControlSuccess;
+    case ScsiRestartAdapter: {
+        USHORT pciHdr[4] = { 0, 0, 0, 0 };
+        if (ScsiPortGetBusData(HwDeviceExtension, PCIConfiguration,
+                               e->BusNumber, e->SlotNumber,
+                               pciHdr, sizeof(pciHdr)) == sizeof(pciHdr)) {
+            USHORT want = (USHORT)((pciHdr[2] | 0x0006u) & (USHORT)~0x0400u);
+            if (want != pciHdr[2]) {
+                ScsiPortSetBusDataByOffset(HwDeviceExtension, PCIConfiguration,
+                                           e->BusNumber, e->SlotNumber,
+                                           &want, 4u, sizeof(want));
+            }
+        }
+        (void)sdhci_init(&e->Host);
+        return ScsiAdapterControlSuccess;
+    }
+    default:
+        return ScsiAdapterControlUnsuccessful;
+    }
+}
+#endif
+
 ULONG NTAPI DriverEntry(PVOID DriverObject, PVOID RegistryPath) {
     HW_INITIALIZATION_DATA hwInit;
     UCHAR ven[5] = "8086";
@@ -761,8 +834,13 @@ ULONG NTAPI DriverEntry(PVOID DriverObject, PVOID RegistryPath) {
 
     for (i = 0u; i < sizeof(hwInit); i++) p[i] = 0;
 
+#ifdef WIN2K
+    hwInit.HwInitializationDataSize = sizeof(HW_INITIALIZATION_DATA);
+    hwInit.HwAdapterControl = EmmcAdapterControl;
+#else
     /* Exact Win98 / NT4 76-byte HW_INITIALIZATION_DATA size (excludes Win2k HwAdapterControl) */
     hwInit.HwInitializationDataSize = FIELD_OFFSET(HW_INITIALIZATION_DATA, HwAdapterControl);
+#endif
     hwInit.AdapterInterfaceType = PCIBus;
     hwInit.HwInitialize = HwInitialize;
     hwInit.HwStartIo = HwStartIo;

@@ -158,6 +158,11 @@ typedef struct _CDC_DEV_EXT {
     BOOLEAN             Removing;
     BOOLEAN             SymLinkCreated;
     UNICODE_STRING      SymLink;
+#ifdef WIN2K
+    BOOLEAN             IfSymLinkValid;
+    UNICODE_STRING      IfSymLink;
+    BOOLEAN             SerialMapWritten;
+#endif
 
     LONG                IoCount;
     KEVENT              RemoveEvent;
@@ -235,7 +240,7 @@ static NTSTATUS CdcSubmitUrbTimeout(PCDC_DEV_EXT ext, PURB urb, ULONG timeoutMs)
 }
 
 static NTSTATUS CdcSubmitUrb(PCDC_DEV_EXT ext, PURB urb) {
-    return CdcSubmitUrbTimeout(ext, urb, 0);
+    return CdcSubmitUrbTimeout(ext, urb, 5000);
 }
 
 static NTSTATUS CdcApplyLineCoding(PCDC_DEV_EXT ext) {
@@ -933,6 +938,15 @@ static NTSTATUS NTAPI CdcPnp(PDEVICE_OBJECT DevObj, PIRP Irp) {
         ext->Started = FALSE;
         KeSetEvent(&ext->RxDataEvent, IO_NO_INCREMENT, FALSE);
         CdcStopBulkIn(ext);
+#ifdef WIN2K
+        if (ext->IfSymLinkValid) {
+            IoSetDeviceInterfaceState(&ext->IfSymLink, FALSE);
+        }
+        if (ext->SerialMapWritten) {
+            RtlDeleteRegistryValue(RTL_REGISTRY_DEVICEMAP, L"SERIALCOMM", L"\\Device\\RP2040COM");
+            ext->SerialMapWritten = FALSE;
+        }
+#endif
         if (ext->SymLinkCreated) {
             IoDeleteSymbolicLink(&ext->SymLink);
             ext->SymLinkCreated = FALSE;
@@ -946,6 +960,17 @@ static NTSTATUS NTAPI CdcPnp(PDEVICE_OBJECT DevObj, PIRP Irp) {
         CdcStopBulkIn(ext);
         CdcReleaseIo(ext);
         KeWaitForSingleObject(&ext->RemoveEvent, Executive, KernelMode, FALSE, NULL);
+#ifdef WIN2K
+        if (ext->IfSymLinkValid) {
+            IoSetDeviceInterfaceState(&ext->IfSymLink, FALSE);
+            RtlFreeUnicodeString(&ext->IfSymLink);
+            ext->IfSymLinkValid = FALSE;
+        }
+        if (ext->SerialMapWritten) {
+            RtlDeleteRegistryValue(RTL_REGISTRY_DEVICEMAP, L"SERIALCOMM", L"\\Device\\RP2040COM");
+            ext->SerialMapWritten = FALSE;
+        }
+#endif
         if (ext->SymLinkCreated) {
             IoDeleteSymbolicLink(&ext->SymLink);
             ext->SymLinkCreated = FALSE;
@@ -979,7 +1004,7 @@ static NTSTATUS NTAPI CdcAddDevice(PDRIVER_OBJECT DriverObject, PDEVICE_OBJECT P
     RtlInitUnicodeString(&devName, L"\\Device\\RP2040COM");
     RtlInitUnicodeString(&symLink, L"\\DosDevices\\COM5");
     status = IoCreateDevice(DriverObject, sizeof(CDC_DEV_EXT), &devName,
-                            FILE_DEVICE_SERIAL_PORT, 0, FALSE, &fdo);
+                            FILE_DEVICE_SERIAL_PORT, 0, TRUE, &fdo);
     if (!NT_SUCCESS(status)) return status;
 
     ext = (PCDC_DEV_EXT)fdo->DeviceExtension;
@@ -1002,9 +1027,38 @@ static NTSTATUS NTAPI CdcAddDevice(PDRIVER_OBJECT DriverObject, PDEVICE_OBJECT P
     if (NT_SUCCESS(IoCreateSymbolicLink(&symLink, &devName))) {
         ext->SymLinkCreated = TRUE;
     }
+#ifdef WIN2K
+    {
+        static const GUID kComPortGuid =
+            { 0x86E0D1E0, 0x8089, 0x11D0, { 0x9C, 0xE4, 0x08, 0x00, 0x3E, 0x30, 0x1F, 0x73 } };
+        if (NT_SUCCESS(IoRegisterDeviceInterface(Pdo, &kComPortGuid, NULL, &ext->IfSymLink))) {
+            ext->IfSymLinkValid = TRUE;
+            IoSetDeviceInterfaceState(&ext->IfSymLink, TRUE);
+        }
+        if (NT_SUCCESS(RtlWriteRegistryValue(RTL_REGISTRY_DEVICEMAP, L"SERIALCOMM",
+                                             L"\\Device\\RP2040COM", REG_SZ,
+                                             L"COM5", sizeof(L"COM5")))) {
+            ext->SerialMapWritten = TRUE;
+        }
+    }
+#endif
     fdo->Flags |= DO_BUFFERED_IO | DO_POWER_PAGABLE;
     fdo->Flags &= ~DO_DEVICE_INITIALIZING;
     return STATUS_SUCCESS;
+}
+
+static NTSTATUS NTAPI CdcCleanup(PDEVICE_OBJECT DevObj, PIRP Irp) {
+    PCDC_DEV_EXT ext = (PCDC_DEV_EXT)DevObj->DeviceExtension;
+    KIRQL oldIrql;
+    KeAcquireSpinLock(&ext->RxLock, &oldIrql);
+    ext->PurgeSeq++;
+    KeReleaseSpinLock(&ext->RxLock, oldIrql);
+    KeSetEvent(&ext->RxDataEvent, IO_NO_INCREMENT, FALSE);
+    return W98CompleteIrp(Irp, STATUS_SUCCESS, 0);
+}
+
+static NTSTATUS NTAPI CdcSystemControl(PDEVICE_OBJECT DevObj, PIRP Irp) {
+    return W98PassDownIrp(((PCDC_DEV_EXT)DevObj->DeviceExtension)->LowerDevice, Irp);
 }
 
 static VOID NTAPI CdcUnload(PDRIVER_OBJECT DriverObject) { UNREFERENCED_PARAMETER(DriverObject); }
@@ -1015,10 +1069,12 @@ NTSTATUS NTAPI DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING Registry
     DriverObject->DriverUnload = CdcUnload;
     DriverObject->MajorFunction[IRP_MJ_CREATE] = CdcCreate;
     DriverObject->MajorFunction[IRP_MJ_CLOSE] = CdcClose;
+    DriverObject->MajorFunction[IRP_MJ_CLEANUP] = CdcCleanup;
     DriverObject->MajorFunction[IRP_MJ_READ] = CdcReadWrite;
     DriverObject->MajorFunction[IRP_MJ_WRITE] = CdcReadWrite;
     DriverObject->MajorFunction[IRP_MJ_DEVICE_CONTROL] = CdcDeviceControl;
     DriverObject->MajorFunction[IRP_MJ_PNP] = CdcPnp;
     DriverObject->MajorFunction[IRP_MJ_POWER] = CdcPower;
+    DriverObject->MajorFunction[IRP_MJ_SYSTEM_CONTROL] = CdcSystemControl;
     return STATUS_SUCCESS;
 }

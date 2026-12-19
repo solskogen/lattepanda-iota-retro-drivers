@@ -1293,8 +1293,9 @@ int sdhci_handle_irq(sdhci_host_t *h, int *completed_out, int *xfer_status_out) 
     st = r32(h, SDHCI_INT_STATUS);
     active_mask = r32(h, SDHCI_SIGNAL_ENABLE);
 
-    /* If nothing signaled (or SIGNAL_ENABLE is 0 during PIO), this IRQ isn't ours */
-    if (active_mask == 0u || (st & (active_mask | SDHCI_INT_ERROR)) == 0u) {
+    /* If nothing signaled (or bus reads all-1s after removal/power-off), this IRQ isn't ours */
+    if (st == 0xFFFFFFFFu || active_mask == 0xFFFFFFFFu ||
+        active_mask == 0u || (st & (active_mask | SDHCI_INT_ERROR)) == 0u) {
         return 0;
     }
 

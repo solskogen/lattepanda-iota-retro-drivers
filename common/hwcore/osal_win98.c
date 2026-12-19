@@ -15,7 +15,7 @@ void *osal_dma_alloc(size_t size, size_t align, uint64_t *phys) {
     va = MmAllocateContiguousMemory((size + PAGE_SIZE - 1) & ~(SIZE_T)(PAGE_SIZE - 1), high);
     if (!va) return NULL;
     RtlZeroMemory(va, size);
-    if (phys) *phys = (uint64_t)MmGetPhysicalAddress(va).LowPart;
+    if (phys) *phys = (uint64_t)MmGetPhysicalAddress(va).QuadPart;
     return va;
 }
 
@@ -28,7 +28,7 @@ void *osal_alloc(size_t size) { return W98AllocNonPaged(size); }
 void  osal_free(void *p) { W98Free(p); }
 
 uint64_t osal_virt_to_phys(const void *va) {
-    return (uint64_t)MmGetPhysicalAddress((PVOID)va).LowPart;
+    return (uint64_t)MmGetPhysicalAddress((PVOID)va).QuadPart;
 }
 
 void osal_udelay(uint32_t us) {

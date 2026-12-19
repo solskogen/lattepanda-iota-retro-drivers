@@ -1,0 +1,44 @@
+; spiint2k.inf - Windows 2000 SP4 WDM Driver for Intel Alder Lake-N SPI Flash Controller
+
+[Version]
+Signature="$WINDOWS NT$"
+Class=System
+ClassGUID={4D36E97D-E325-11CE-BFC1-08002BE10318}
+Provider=%Mfg%
+DriverVer=12/19/2026,5.1.0.0
+
+[DestinationDirs]
+DefaultDestDir=12
+Spi.CopyFiles=12
+
+[SourceDisksNames]
+1=%DiskName%,,,
+
+[SourceDisksFiles]
+spiint2k.sys=1
+
+[Manufacturer]
+%Mfg%=IntelSpi
+
+[IntelSpi]
+%PCI\VEN_8086&DEV_54A4.DeviceDesc%=Spi.Install,PCI\VEN_8086&DEV_54A4
+
+[Spi.Install]
+CopyFiles=Spi.CopyFiles
+
+[Spi.CopyFiles]
+spiint2k.sys
+
+[Spi.Install.Services]
+AddService=spiint2k,0x00000002,Spi.Service
+
+[Spi.Service]
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%12%\spiint2k.sys
+
+[Strings]
+Mfg="LattePanda Iota Win2k Project (Intel SPI)"
+DiskName="LattePanda Iota Windows 2000 Driver Disk"
+PCI\VEN_8086&DEV_54A4.DeviceDesc="Intel Alder Lake-N PCH SPI Flash Controller"

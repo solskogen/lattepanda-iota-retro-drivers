@@ -127,6 +127,9 @@ typedef struct _HDA_HW {
     hda_dev_t        Core;
     KSPIN_LOCK       VerbLock;   /* Serializes all calls into hda_core */
     KDPC             UnsolDpc;   /* Handles jack-sense unsolicited responses */
+    volatile LONG    UnsolStopping;
+    volatile LONG    UnsolDpcActive;
+    PDEVICE_OBJECT   Pdo;
     PINTERRUPTSYNC   IntSync;
     PPORTWAVECYCLIC  WavePort;
     PSERVICEGROUP    ServiceGroup;
@@ -183,7 +186,26 @@ typedef struct _HDA_HW {
 #define IGFX_AUD_FREQ_TGL_BROKEN    0x10u
 #define IGFX_SKL_CODEC_WAKE         (1u << 15)
 
+#ifdef WIN2K
+__declspec(dllimport) ULONG NTAPI HalGetBusDataByOffset(
+    ULONG BusDataType,
+    ULONG BusNumber,
+    ULONG SlotNumber,
+    PVOID Buffer,
+    ULONG Offset,
+    ULONG Length);
+#endif
+
 static ULONG HdaPciReadConfig32(UCHAR bus, UCHAR dev, UCHAR func, UCHAR reg) {
+#ifdef WIN2K
+    ULONG val = 0xFFFFFFFFu;
+    ULONG slot = ((ULONG)(dev & 0x1Fu)) | ((ULONG)(func & 0x07u) << 5);
+    if (HalGetBusDataByOffset(4u /* PCIConfiguration */, (ULONG)bus, slot, &val,
+                              (ULONG)(reg & 0xFCu), sizeof(val)) != sizeof(val)) {
+        return 0xFFFFFFFFu;
+    }
+    return val;
+#else
     ULONG addr = 0x80000000u | ((ULONG)bus << 16) |
                  ((ULONG)(dev & 0x1Fu) << 11) |
                  ((ULONG)(func & 0x07u) << 8) |
@@ -202,6 +224,7 @@ static ULONG HdaPciReadConfig32(UCHAR bus, UCHAR dev, UCHAR func, UCHAR reg) {
         __asm__ __volatile__("sti" ::: "memory");
     }
     return val;
+#endif
 }
 
 static ULONG HdaIgfxHdmiGetN(ULONG pixClockKhz, ULONG rateHz) {
@@ -492,7 +515,11 @@ static VOID HdaHwRelease(PHDA_HW hw) {
             hw->IntSync->lpVtbl->Release(hw->IntSync);
             hw->IntSync = NULL;
         }
+        InterlockedExchange(&hw->UnsolStopping, 1);
         KeRemoveQueueDpc(&hw->UnsolDpc);
+        while (hw->UnsolDpcActive != 0) {
+            KeStallExecutionProcessor(50u);
+        }
         hda_shutdown(&hw->Core);
         if (hw->MmioBase) {
             MmUnmapIoSpace(hw->MmioBase, hw->MmioLength);
@@ -541,7 +568,11 @@ static BOOLEAN HdaIsRebiosDirectReady(VOID) {
     ULONG sig0, sig1;
 
     phys.QuadPart = 0;
+#ifdef WIN2K
+    p0 = MmMapIoSpace(phys, 0x1000u, MmCached);
+#else
     p0 = MmMapIoSpace(phys, 0x1000u, MmNonCached);
+#endif
     if (!p0)
         return FALSE;
 
@@ -555,28 +586,32 @@ static BOOLEAN HdaIsRebiosDirectReady(VOID) {
 static VOID HdaEnsureIgfxReady(PHDA_HW hw) {
     KIRQL oldIrql;
 
-    if (!hw || !hw->HdmiEnabled || hw->GpuIgfxInitState == 2)
+    PDEVICE_OBJECT pdo;
+
+    if (!hw || !hw->HdmiEnabled || (*(volatile LONG *)&hw->GpuIgfxInitState) == 2)
         return;
 
     if (InterlockedExchange(&hw->GpuIgfxInitState, 1) != 0)
         return;
 
-    if (g_HdaPdo && W98ReadDriverFlag(g_HdaPdo, L"DisableHdmiAudio")) {
+    pdo = hw->Pdo ? hw->Pdo : g_HdaPdo;
+
+    if (pdo && W98ReadDriverFlag(pdo, L"DisableHdmiAudio")) {
         InterlockedExchange(&hw->GpuIgfxInitState, 2);
         return;
     }
 
     if (HdaIsRebiosPresent() &&
-        !(g_HdaPdo && W98ReadDriverFlag(g_HdaPdo, L"ForceIgfxMmio")) &&
+        !(pdo && W98ReadDriverFlag(pdo, L"ForceIgfxMmio")) &&
         !HdaIsRebiosDirectReady()) {
         /* Under ReBIOS, touching 00:02.0 BAR0 trips pci_virt_watch() and halts
-         * emulated VGA/VBE redraws. Wait until igfx98 enters ReBIOS direct GOP
+         * emulated VGA/VBE redraws. Wait until igfx enters ReBIOS direct GOP
          * framebuffer mode (signaled in volatile BIOS ICA 0x4F0). */
         InterlockedExchange(&hw->GpuIgfxInitState, 0);
         return;
     }
 
-    HdaIgfxPowerUp(hw, g_HdaPdo);
+    HdaIgfxPowerUp(hw, pdo);
     if (hw->GpuMmioBase) {
         if (!hw->Core.hdmi.found) {
             HdaIgfxCodecWakeOverride(hw, TRUE);
@@ -621,12 +656,16 @@ static VOID NTAPI HdaUnsolDpcRoutine(
     UNREFERENCED_PARAMETER(SystemArgument1);
     UNREFERENCED_PARAMETER(SystemArgument2);
 
-    if (!hw || !hw->MmioBase)
+    if (!hw || !hw->MmioBase || hw->UnsolStopping)
         return;
 
-    KeAcquireSpinLock(&hw->VerbLock, &oldIrql);
-    hda_process_unsol(&hw->Core);
-    KeReleaseSpinLock(&hw->VerbLock, oldIrql);
+    InterlockedIncrement(&hw->UnsolDpcActive);
+    if (!hw->UnsolStopping && hw->MmioBase) {
+        KeAcquireSpinLock(&hw->VerbLock, &oldIrql);
+        hda_process_unsol(&hw->Core);
+        KeReleaseSpinLock(&hw->VerbLock, oldIrql);
+    }
+    InterlockedDecrement(&hw->UnsolDpcActive);
 }
 
 static BOOLEAN HdaIsrHandleStream(PHDA_HW hw, hda_stream_t *stream) {
@@ -842,27 +881,27 @@ static ULONG NTAPI Stream_Release(IMiniportWaveCyclicStream *This) {
 
 typedef VOID (NTAPI *PFN_IDMA_PHYSICAL_ADDRESS)(IDmaChannel *This, PHYSICAL_ADDRESS *OutPhys);
 
-static ULONG HdaGetDmaPhysicalAddress(PDMACHANNEL DmaChannel, PVOID DmaVirt) {
+static uint64_t HdaGetDmaPhysicalAddress(PDMACHANNEL DmaChannel, PVOID DmaVirt) {
     PHYSICAL_ADDRESS phys;
     phys.QuadPart = 0;
-    /* Win98 PORTCLS.SYS IDmaChannel::PhysicalAddress takes (This, OutPhys) via hidden out-ptr ABI */
+    /* Win98/Win2k PORTCLS.SYS IDmaChannel::PhysicalAddress takes (This, OutPhys) via hidden out-ptr ABI */
     if (DmaChannel && DmaChannel->lpVtbl && DmaChannel->lpVtbl->PhysicalAddress) {
         ((PFN_IDMA_PHYSICAL_ADDRESS)(PVOID)DmaChannel->lpVtbl->PhysicalAddress)(DmaChannel, &phys);
     }
-    if (phys.LowPart == 0u && DmaVirt != NULL) {
+    if (phys.QuadPart == 0 && DmaVirt != NULL) {
         phys = MmGetPhysicalAddress(DmaVirt);
     }
-    return (ULONG)phys.LowPart;
+    return (uint64_t)phys.QuadPart;
 }
 
 static NTSTATUS HdaProgramStream(PHDA_STREAM s) {
     ULONG bufSize = s->DmaChannel->lpVtbl->BufferSize(s->DmaChannel);
     PVOID dmaVirt = s->DmaChannel->lpVtbl->SystemAddress(s->DmaChannel);
-    ULONG dmaPhysLo = HdaGetDmaPhysicalAddress(s->DmaChannel, dmaVirt);
+    uint64_t dmaPhys = HdaGetDmaPhysicalAddress(s->DmaChannel, dmaVirt);
     KIRQL oldIrql;
     int rc;
 
-    if (!dmaVirt || bufSize < HDA_BDL_FRAGS * 128u || dmaPhysLo == 0u || (dmaPhysLo & 0x7Fu) != 0u) {
+    if (!dmaVirt || bufSize < HDA_BDL_FRAGS * 128u || dmaPhys == 0u || (dmaPhys & 0x7Fu) != 0u) {
         s->Armed = FALSE;
         return STATUS_INSUFFICIENT_RESOURCES;
     }
@@ -872,16 +911,16 @@ static NTSTATUS HdaProgramStream(PHDA_STREAM s) {
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
-    if (!s->Capture && s->Hw->HdmiEnabled && s->Hw->GpuIgfxInitState == 0) {
+    if (!s->Capture && s->Hw->HdmiEnabled && (*(volatile LONG *)&s->Hw->GpuIgfxInitState) == 0) {
         HdaEnsureIgfxReady(s->Hw);
     }
 
     KeAcquireSpinLock(&s->Hw->VerbLock, &oldIrql);
-    if (!s->Capture && s->Hw->GpuIgfxInitState == 2) {
+    if (!s->Capture && (*(volatile LONG *)&s->Hw->GpuIgfxInitState) == 2) {
         HdaIgfxSetAudioRate(s->Hw, s->SampleRate);
     }
     rc = hda_stream_setup(&s->Hw->Core, s->CoreStream,
-                          (uint64_t)dmaPhysLo, bufSize,
+                          dmaPhys, bufSize,
                           HDA_BDL_FRAGS, s->HdaFmt);
     KeReleaseSpinLock(&s->Hw->VerbLock, oldIrql);
     s->Armed = (rc == 0) ? TRUE : FALSE;
@@ -1805,6 +1844,7 @@ static NTSTATUS NTAPI HdaStartDevice(
     hw->RefCount = 1;
     KeInitializeSpinLock(&hw->VerbLock);
     KeInitializeDpc(&hw->UnsolDpc, HdaUnsolDpcRoutine, hw);
+    hw->Pdo = g_HdaPdo;
 
     memDesc = ResourceList->lpVtbl->FindTranslatedEntry(ResourceList, CmResourceTypeMemory, 0);
     if (!memDesc) { HdaHwRelease(hw); return STATUS_INSUFFICIENT_RESOURCES; }

@@ -444,6 +444,10 @@ static NTSTATUS NTAPI I2cPower(PDEVICE_OBJECT DevObj, PIRP Irp) {
     return W98DefaultPower(ext->LowerDevice, Irp);
 }
 
+static NTSTATUS NTAPI I2cSystemControl(PDEVICE_OBJECT DevObj, PIRP Irp) {
+    return W98PassDownIrp(((PI2CDW_DEV_EXT)DevObj->DeviceExtension)->LowerDevice, Irp);
+}
+
 static NTSTATUS NTAPI I2cAddDevice(PDRIVER_OBJECT DriverObject, PDEVICE_OBJECT Pdo) {
     UNICODE_STRING devName, symLink;
     PDEVICE_OBJECT fdo = NULL;
@@ -493,5 +497,6 @@ NTSTATUS NTAPI DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING Registry
     DriverObject->MajorFunction[IRP_MJ_DEVICE_CONTROL] = I2cDeviceControl;
     DriverObject->MajorFunction[IRP_MJ_PNP] = I2cPnp;
     DriverObject->MajorFunction[IRP_MJ_POWER] = I2cPower;
+    DriverObject->MajorFunction[IRP_MJ_SYSTEM_CONTROL] = I2cSystemControl;
     return STATUS_SUCCESS;
 }

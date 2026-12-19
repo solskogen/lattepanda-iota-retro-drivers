@@ -79,7 +79,8 @@ typedef struct _XHCI_PIPE_OBJ {
 typedef struct _XHCI_PDO_EXT {
     XHCI_COMMON_EXT  Common;
     PDEVICE_OBJECT   Self;
-    BOOLEAN          Present;       /* Still attached on bus */
+    BOOLEAN          Present;
+    BOOLEAN          Seen;       /* Still attached on bus */
     BOOLEAN          Removed;       /* PnP REMOVE received */
     BOOLEAN          Started;
     BOOLEAN          IsHub;
@@ -138,6 +139,9 @@ typedef struct _XHCI_FDO_EXT {
     PUCHAR            MmioBase;
     ULONG             MmioLength;
     BOOLEAN           Takeover;
+#ifdef WIN2K
+    BOOLEAN           BootUsbStorage;
+#endif
     BOOLEAN           Started;
     BOOLEAN           Stopping;
 
@@ -175,6 +179,8 @@ typedef struct _XHCI_FDO_EXT {
     KEVENT            HotplugIdleEvent;
     LONG              PendingPipeResetWork;
     KEVENT            PipeResetDoneEvent;
+    LONG              ActiveDpcs;
+    KEVENT            DpcIdleEvent;
 
     /* Child PDO table */
     PDEVICE_OBJECT    Pdos[XHCI_MAX_PDOS];
@@ -188,7 +194,11 @@ static PVOID W98GetMdlVa(PMDL Mdl) {
     if (Mdl->MdlFlags & (MDL_MAPPED_TO_SYSTEM_VA | MDL_SOURCE_IS_NONPAGED_POOL)) {
         return Mdl->MappedSystemVa;
     }
+#ifdef WIN2K
+    return MmMapLockedPagesSpecifyCache(Mdl, KernelMode, MmCached, NULL, FALSE, NormalPagePriority);
+#else
     return MmMapLockedPages(Mdl, KernelMode);
+#endif
 }
 
 static PVOID W98GetUrbBuffer(PVOID TransferBuffer, PMDL TransferBufferMDL) {
@@ -445,6 +455,8 @@ static VOID NTAPI XhciCancelIrp(PDEVICE_OBJECT DevObj, PIRP Irp) {
             xhci_cancel_td(&fdo->Hc, req->Td);
             if (req->Completed) {
                 RemoveEntryList(&req->DoneLink);
+                finalStatus = req->FinalStatus;
+                finalUsbd   = req->FinalUsbdStatus;
             } else {
                 /* xhci_cancel_td failed: detach callback & complete IRP immediately so it never leaks */
                 if (req->Td->in_use && req->Td->cb_ctx == req) {
@@ -452,12 +464,12 @@ static VOID NTAPI XhciCancelIrp(PDEVICE_OBJECT DevObj, PIRP Irp) {
                     req->Td->cb_ctx = NULL;
                 }
                 req->Completed = TRUE;
+                finalStatus = STATUS_CANCELLED;
+                finalUsbd   = USBD_STATUS_CANCELED;
             }
             Irp->Tail.Overlay.DriverContext[0] = NULL;
             urb         = req->Urb;
             lenField    = req->UrbLenField;
-            finalStatus = STATUS_CANCELLED;
-            finalUsbd   = USBD_STATUS_CANCELED;
             actualLen   = req->ActualLen;
             completeNow = TRUE;
         } else if (req->Completed) {
@@ -536,9 +548,14 @@ static VOID NTAPI XhciEvtDpc(PKDPC Dpc, PVOID DeferredContext, PVOID Arg1, PVOID
     UNREFERENCED_PARAMETER(Arg1);
     UNREFERENCED_PARAMETER(Arg2);
 
-    if (ext->Stopping || !ext->Hc.initialized) return;
-
     KeAcquireSpinLock(&ext->Lock, &oldIrql);
+    if (ext->Stopping || !ext->Hc.initialized) {
+        KeReleaseSpinLock(&ext->Lock, oldIrql);
+        return;
+    }
+    if (++ext->ActiveDpcs == 1) {
+        KeClearEvent(&ext->DpcIdleEvent);
+    }
     evts = xhci_handle_events(&ext->Hc);
     portChanged = ext->Hc.port_change_seen ? TRUE : FALSE;
     if (evts > 0 || portChanged || ext->Hc.hse_seen) {
@@ -552,6 +569,12 @@ static VOID NTAPI XhciEvtDpc(PKDPC Dpc, PVOID DeferredContext, PVOID Arg1, PVOID
     if (portChanged) {
         XhciQueueHotplugWork(ext);
     }
+
+    KeAcquireSpinLock(&ext->Lock, &oldIrql);
+    if (--ext->ActiveDpcs == 0) {
+        KeSetEvent(&ext->DpcIdleEvent, IO_NO_INCREMENT, FALSE);
+    }
+    KeReleaseSpinLock(&ext->Lock, oldIrql);
 }
 
 static BOOLEAN NTAPI XhciIsr(PKINTERRUPT Interrupt, PVOID ServiceContext) {
@@ -721,10 +744,10 @@ static VOID XhciSyncPdoList(PXHCI_FDO_EXT ext) {
     ULONG i;
     uint8_t s;
 
-    /* Mark all existing PDOs tentatively absent */
+    /* Mark all existing PDOs tentatively unseen without dropping Present during live I/O */
     for (i = 0; i < ext->NumPdos; i++) {
         if (ext->Pdos[i]) {
-            ((PXHCI_PDO_EXT)ext->Pdos[i]->DeviceExtension)->Present = FALSE;
+            ((PXHCI_PDO_EXT)ext->Pdos[i]->DeviceExtension)->Seen = FALSE;
         }
     }
 
@@ -735,6 +758,11 @@ static VOID XhciSyncPdoList(PXHCI_FDO_EXT ext) {
         UCHAR numIfaces = 1;
 
         if (!dev || !dev->in_use) continue;
+#ifdef WIN2K
+        /* Monolithic xHCI manages external hubs internally; suppress hub PDOs so
+         * Win2000's signed inbox usbhub.sys never tries to bind to them. */
+        if (dev->is_hub) continue;
+#endif
 
         if (dev->dev_desc.bDeviceClass == 0 && dev->cfg_desc &&
             dev->cfg_desc_len >= sizeof(usb_cfg_desc_t)) {
@@ -751,19 +779,43 @@ static VOID XhciSyncPdoList(PXHCI_FDO_EXT ext) {
             for (mi = 0; mi < numIfaces; mi++) {
                 PDEVICE_OBJECT pdo = XhciFindPdo(ext, s, dev->dev_gen, TRUE, mi);
                 if (pdo) {
-                    ((PXHCI_PDO_EXT)pdo->DeviceExtension)->Present = TRUE;
+                    PXHCI_PDO_EXT pe = (PXHCI_PDO_EXT)pdo->DeviceExtension;
+                    pe->Seen = TRUE;
+                    pe->Present = TRUE;
                 } else {
-                    XhciCreateChildPdo(ext, dev, TRUE, mi);
+                    PDEVICE_OBJECT created = XhciCreateChildPdo(ext, dev, TRUE, mi);
+                    if (created) {
+                        ((PXHCI_PDO_EXT)created->DeviceExtension)->Seen = TRUE;
+                    }
                 }
             }
         } else {
             PDEVICE_OBJECT pdo = XhciFindPdo(ext, s, dev->dev_gen, FALSE, 0);
             if (pdo) {
-                ((PXHCI_PDO_EXT)pdo->DeviceExtension)->Present = TRUE;
+                PXHCI_PDO_EXT pe = (PXHCI_PDO_EXT)pdo->DeviceExtension;
+                pe->Seen = TRUE;
+                pe->Present = TRUE;
             } else {
-                XhciCreateChildPdo(ext, dev, FALSE, 0);
+                PDEVICE_OBJECT created = XhciCreateChildPdo(ext, dev, FALSE, 0);
+                if (created) {
+                    ((PXHCI_PDO_EXT)created->DeviceExtension)->Seen = TRUE;
+                }
             }
         }
+    }
+
+    {
+        KIRQL oldIrql;
+        KeAcquireSpinLock(&ext->Lock, &oldIrql);
+        for (i = 0; i < ext->NumPdos; i++) {
+            if (ext->Pdos[i]) {
+                PXHCI_PDO_EXT pe = (PXHCI_PDO_EXT)ext->Pdos[i]->DeviceExtension;
+                if (!pe->Seen) {
+                    pe->Present = FALSE;
+                }
+            }
+        }
+        KeReleaseSpinLock(&ext->Lock, oldIrql);
     }
 }
 
@@ -983,8 +1035,8 @@ static NTSTATUS XhciParseAndFillInterface(
                     pi->Interval          = ed->bInterval;
                     pi->PipeType          = (USBD_PIPE_TYPE)xferType;
                     pi->PipeHandle        = (USBD_PIPE_HANDLE)pObj;
-                    if (pi->MaximumTransferSize == 0) {
-                        pi->MaximumTransferSize = 65536;
+                    if (pi->MaximumTransferSize == 0 || pi->MaximumTransferSize > 65536u) {
+                        pi->MaximumTransferSize = 65536u;
                     }
                 }
                 (*epCount)++;
@@ -1320,6 +1372,10 @@ static NTSTATUS XhciHandleUrb(PXHCI_PDO_EXT pdo, PIRP Irp, PURB urb) {
             urb->UrbHeader.Status = USBD_STATUS_INVALID_PARAMETER;
             return W98CompleteIrp(Irp, STATUS_INVALID_PARAMETER, 0);
         }
+        if (r->TransferBufferLength > 0 && !buf) {
+            urb->UrbHeader.Status = USBD_STATUS_INVALID_PARAMETER;
+            return W98CompleteIrp(Irp, STATUS_INVALID_PARAMETER, 0);
+        }
 
         /* For composite interface PDOs, return synthesized single-interface config desc */
         if (urb->UrbHeader.Function == URB_FUNCTION_GET_DESCRIPTOR_FROM_DEVICE &&
@@ -1349,6 +1405,10 @@ static NTSTATUS XhciHandleUrb(PXHCI_PDO_EXT pdo, PIRP Irp, PURB urb) {
     case URB_FUNCTION_SET_DESCRIPTOR_TO_ENDPOINT: {
         struct _URB_CONTROL_DESCRIPTOR_REQUEST *r = &urb->UrbControlDescriptorRequest;
         buf = W98GetUrbBuffer(r->TransferBuffer, r->TransferBufferMDL);
+        if (r->TransferBufferLength > 0 && !buf) {
+            urb->UrbHeader.Status = USBD_STATUS_INVALID_PARAMETER;
+            return W98CompleteIrp(Irp, STATUS_INVALID_PARAMETER, 0);
+        }
         setup.bmRequestType = (urb->UrbHeader.Function == URB_FUNCTION_SET_DESCRIPTOR_TO_DEVICE) ? 0x00u :
                               (urb->UrbHeader.Function == URB_FUNCTION_SET_DESCRIPTOR_TO_INTERFACE) ? 0x01u : 0x02u;
         setup.bRequest = 0x07; /* SET_DESCRIPTOR */
@@ -1704,6 +1764,16 @@ static PVOID XhciBuildQueryId(PXHCI_PDO_EXT pdo, BUS_QUERY_ID_TYPE idType) {
             pos = W98AppendHex(tmp, pos, 240, pdo->InterfaceNumber, 2);
         }
         tmp[pos++] = L'\0';
+#ifdef WIN2K
+        {
+            UCHAR cls = (pdo->IsComposite || pdo->DevClass == 0) ? pdo->IfClass : pdo->DevClass;
+            UCHAR pro = (pdo->IsComposite || pdo->DevClass == 0) ? pdo->IfProtocol : pdo->DevProtocol;
+            if (pdo->Common.Fdo->BootUsbStorage && cls == 0x08u && pro == 0x50u) {
+                pos = W98AppendWStr(tmp, pos, 240, L"LPUSBSTOR\\BOT");
+                tmp[pos++] = L'\0';
+            }
+        }
+#endif
         tmp[pos++] = L'\0';
         bytes = pos * sizeof(WCHAR);
         break;
@@ -1712,6 +1782,16 @@ static PVOID XhciBuildQueryId(PXHCI_PDO_EXT pdo, BUS_QUERY_ID_TYPE idType) {
         UCHAR cls = (pdo->IsComposite || pdo->DevClass == 0) ? pdo->IfClass : pdo->DevClass;
         UCHAR sub = (pdo->IsComposite || pdo->DevClass == 0) ? pdo->IfSubClass : pdo->DevSubClass;
         UCHAR pro = (pdo->IsComposite || pdo->DevClass == 0) ? pdo->IfProtocol : pdo->DevProtocol;
+
+#ifdef WIN2K
+        if (pdo->Common.Fdo->BootUsbStorage && cls == 0x08u && pro == 0x50u) {
+            pos = W98AppendWStr(tmp, pos, 240, L"LPUSBSTOR\\BOT");
+            tmp[pos++] = L'\0';
+            tmp[pos++] = L'\0';
+            bytes = pos * sizeof(WCHAR);
+            break;
+        }
+#endif
 
         pos = W98AppendWStr(tmp, pos, 240, L"USB\\Class_");
         pos = W98AppendHex(tmp, pos, 240, cls, 2);
@@ -1839,15 +1919,34 @@ static NTSTATUS XhciPdoPnp(PDEVICE_OBJECT Pdo, PIRP Irp) {
     case IRP_MN_QUERY_CAPABILITIES: {
         PDEVICE_CAPABILITIES caps = sp->Parameters.DeviceCapabilities.Capabilities;
         if (caps) {
-            caps->Removable     = TRUE;
-            caps->UniqueID      = TRUE;
-            caps->SilentInstall = pdo->IsHub ? TRUE : FALSE;
-            caps->RawDeviceOK   = pdo->IsHub ? TRUE : FALSE;
+            caps->Removable         = TRUE;
+            caps->UniqueID          = TRUE;
+            caps->SilentInstall     = pdo->IsHub ? TRUE : FALSE;
+            caps->RawDeviceOK       = pdo->IsHub ? TRUE : FALSE;
             caps->SurpriseRemovalOK = TRUE;
-            caps->Address       = pdo->PortPath[pdo->Tier];
-            caps->UINumber      = pdo->PortPath[0];
+            caps->Address           = pdo->PortPath[pdo->Tier];
+            caps->UINumber          = pdo->PortPath[0];
+            caps->SystemWake        = PowerSystemUnspecified;
+            caps->DeviceWake        = PowerDeviceUnspecified;
+            caps->DeviceState[PowerSystemWorking]    = PowerDeviceD0;
+            caps->DeviceState[PowerSystemSleeping1]  = PowerDeviceD3;
+            caps->DeviceState[PowerSystemSleeping2]  = PowerDeviceD3;
+            caps->DeviceState[PowerSystemSleeping3]  = PowerDeviceD3;
+            caps->DeviceState[PowerSystemHibernate]  = PowerDeviceD3;
+            caps->DeviceState[PowerSystemShutdown]   = PowerDeviceD3;
         }
         return W98CompleteIrp(Irp, STATUS_SUCCESS, 0);
+    }
+
+    case IRP_MN_QUERY_BUS_INFORMATION: {
+        static const GUID kUsbBusGuid =
+            { 0x9D7DEBBC, 0xC85D, 0x11D1, { 0x9E, 0xB4, 0x00, 0x60, 0x08, 0xC3, 0xA1, 0x9A } };
+        PPNP_BUS_INFORMATION bi = (PPNP_BUS_INFORMATION)W98AllocPaged(sizeof(PNP_BUS_INFORMATION));
+        if (!bi) return W98CompleteIrp(Irp, STATUS_INSUFFICIENT_RESOURCES, 0);
+        bi->BusTypeGuid   = kUsbBusGuid;
+        bi->LegacyBusType = PNPBus;
+        bi->BusNumber     = 0;
+        return W98CompleteIrp(Irp, STATUS_SUCCESS, (ULONG_PTR)bi);
     }
 
     case IRP_MN_QUERY_DEVICE_TEXT: {
@@ -1894,12 +1993,61 @@ static NTSTATUS XhciPdoPnp(PDEVICE_OBJECT Pdo, PIRP Irp) {
         }
         return W98CompleteIrp(Irp, Irp->IoStatus.Status, Irp->IoStatus.Information);
 
+#ifdef WIN2K
+    case IRP_MN_DEVICE_USAGE_NOTIFICATION:
+        if (sp->Parameters.UsageNotification.InPath) {
+            Pdo->Flags &= ~DO_POWER_PAGABLE;
+            if (fdo && fdo->Self) {
+                fdo->Self->Flags &= ~DO_POWER_PAGABLE;
+            }
+        }
+        return W98CompleteIrp(Irp, STATUS_SUCCESS, 0);
+#endif
+
     default:
         return W98CompleteIrp(Irp, Irp->IoStatus.Status, Irp->IoStatus.Information);
     }
 }
 
 /* ---- FDO Start, Cleanup, PnP & IOCTLs ----------------------------------- */
+
+#ifdef WIN2K
+static WCHAR g_XhciServiceRegPath[128];
+
+static BOOLEAN XhciReadServiceDword(const WCHAR *valueName, ULONG *outVal) {
+    static const WCHAR paramsSuffix[] = L"\\Parameters";
+    WCHAR pathBuf[160];
+    UNICODE_STRING keyPath, name;
+    OBJECT_ATTRIBUTES oa;
+    HANDLE h = NULL;
+    UCHAR buf[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + sizeof(ULONG)];
+    PKEY_VALUE_PARTIAL_INFORMATION kv = (PKEY_VALUE_PARTIAL_INFORMATION)buf;
+    ULONG resultLen = 0;
+    ULONG pos = 0, val = 0, i;
+    BOOLEAN found = FALSE;
+
+    if (!g_XhciServiceRegPath[0] || !valueName) {
+        return FALSE;
+    }
+    pos = W98AppendWStr(pathBuf, pos, 158, g_XhciServiceRegPath);
+    pos = W98AppendWStr(pathBuf, pos, 158, paramsSuffix);
+    RtlInitUnicodeString(&keyPath, pathBuf);
+    InitializeObjectAttributes(&oa, &keyPath, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+    if (!NT_SUCCESS(ZwOpenKey(&h, KEY_READ, &oa))) {
+        return FALSE;
+    }
+    RtlInitUnicodeString(&name, valueName);
+    if (NT_SUCCESS(ZwQueryValueKey(h, &name, KeyValuePartialInformation, buf, sizeof(buf), &resultLen))) {
+        for (i = 0; i < kv->DataLength && i < sizeof(ULONG); i++) {
+            val |= ((ULONG)kv->Data[i]) << (i * 8u);
+        }
+        if (outVal) *outVal = val;
+        found = TRUE;
+    }
+    ZwClose(h);
+    return found;
+}
+#endif
 
 static BOOLEAN XhciReadTakeoverFlag(PDEVICE_OBJECT Pdo) {
     HANDLE h;
@@ -1909,20 +2057,58 @@ static BOOLEAN XhciReadTakeoverFlag(PDEVICE_OBJECT Pdo) {
     ULONG resultLen = 0;
     BOOLEAN enabled = FALSE; /* Default OFF (passive/USB-boot safe) if key missing */
 
-    if (!Pdo || !NT_SUCCESS(IoOpenDeviceRegistryKey(Pdo, PLUGPLAY_REGKEY_DRIVER, KEY_READ, &h))) {
-        return enabled;
+    if (Pdo && NT_SUCCESS(IoOpenDeviceRegistryKey(Pdo, PLUGPLAY_REGKEY_DRIVER, KEY_READ, &h))) {
+        RtlInitUnicodeString(&name, L"EnableXhciTakeover");
+        if (NT_SUCCESS(ZwQueryValueKey(h, &name, KeyValuePartialInformation, buf, sizeof(buf), &resultLen))) {
+            ULONG i;
+            enabled = FALSE;
+            for (i = 0; i < kv->DataLength && i < sizeof(ULONG); i++) {
+                if (kv->Data[i]) enabled = TRUE;
+            }
+            ZwClose(h);
+            return enabled;
+        }
+        ZwClose(h);
     }
-    RtlInitUnicodeString(&name, L"EnableXhciTakeover");
-    if (NT_SUCCESS(ZwQueryValueKey(h, &name, KeyValuePartialInformation, buf, sizeof(buf), &resultLen))) {
-        ULONG i;
-        enabled = FALSE;
-        for (i = 0; i < kv->DataLength && i < sizeof(ULONG); i++) {
-            if (kv->Data[i]) enabled = TRUE;
+#ifdef WIN2K
+    {
+        ULONG val = 0;
+        if (XhciReadServiceDword(L"EnableXhciTakeover", &val)) {
+            return val ? TRUE : FALSE;
         }
     }
-    ZwClose(h);
+#endif
     return enabled;
 }
+
+#ifdef WIN2K
+static BOOLEAN XhciReadBootUsbStorageFlag(PDEVICE_OBJECT Pdo) {
+    HANDLE h;
+    UNICODE_STRING name;
+    UCHAR buf[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + sizeof(ULONG)];
+    PKEY_VALUE_PARTIAL_INFORMATION kv = (PKEY_VALUE_PARTIAL_INFORMATION)buf;
+    ULONG resultLen = 0;
+    ULONG val = 0;
+
+    if (Pdo && NT_SUCCESS(IoOpenDeviceRegistryKey(Pdo, PLUGPLAY_REGKEY_DRIVER, KEY_READ, &h))) {
+        RtlInitUnicodeString(&name, L"BootUsbStorage");
+        if (NT_SUCCESS(ZwQueryValueKey(h, &name, KeyValuePartialInformation, buf, sizeof(buf), &resultLen))) {
+            ULONG i;
+            BOOLEAN enabled = FALSE;
+            for (i = 0; i < kv->DataLength && i < sizeof(ULONG); i++) {
+                if (kv->Data[i]) enabled = TRUE;
+            }
+            ZwClose(h);
+            return enabled;
+        }
+        ZwClose(h);
+    }
+    if (XhciReadServiceDword(L"BootUsbStorage", &val)) {
+        return val ? TRUE : FALSE;
+    }
+    return FALSE;
+}
+#endif
 
 static NTSTATUS XhciStartDevice(PXHCI_FDO_EXT ext, PIRP Irp) {
     PIO_STACK_LOCATION sp = IoGetCurrentIrpStackLocation(Irp);
@@ -1955,6 +2141,9 @@ static NTSTATUS XhciStartDevice(PXHCI_FDO_EXT ext, PIRP Irp) {
     if (!ext->MmioBase) return STATUS_INSUFFICIENT_RESOURCES;
 
     ext->Takeover = XhciReadTakeoverFlag(ext->Pdo);
+#ifdef WIN2K
+    ext->BootUsbStorage = XhciReadBootUsbStorageFlag(ext->Pdo);
+#endif
     if (!ext->Takeover) {
         /* Passive monitor mode: read-only capability registers, BIOS retains ownership */
         ULONG capBase = w98_read32(ext->MmioBase, 0x00);
@@ -2005,6 +2194,42 @@ static NTSTATUS XhciStartDevice(PXHCI_FDO_EXT ext, PIRP Irp) {
     KeWaitForSingleObject(&ext->EnumMutex, Executive, KernelMode, FALSE, NULL);
     XhciAcquireSyncCoreLock(ext);
     xhci_enumerate_all(&ext->Hc);
+#ifdef WIN2K
+    if (ext->BootUsbStorage) {
+        /* Wait up to 5 s for slow-training USB 3.x SSD bridges (e.g. 174c:55aa) after HCRST */
+        ULONG iter;
+        for (iter = 0; iter < 50u; iter++) {
+            BOOLEAN foundBot = FALSE;
+            uint8_t s;
+            for (s = 1; s <= ext->Hc.max_slots && !foundBot; s++) {
+                xhci_device_t *dev = ext->Hc.devs[s];
+                UCHAR numIf = 1, mi;
+                if (!dev || !dev->in_use || dev->is_hub) continue;
+                if (dev->dev_desc.bDeviceClass == 0 && dev->cfg_desc &&
+                    dev->cfg_desc_len >= sizeof(usb_cfg_desc_t)) {
+                    const usb_cfg_desc_t *cd = (const usb_cfg_desc_t *)dev->cfg_desc;
+                    if (cd->bNumInterfaces > 1) numIf = cd->bNumInterfaces;
+                }
+                for (mi = 0; mi < numIf; mi++) {
+                    UCHAR cls = 0, sub = 0, pro = 0;
+                    XhciFindIfaceInfo(dev, mi, &cls, &sub, &pro);
+                    if (cls == 0x08u && pro == 0x50u) {
+                        foundBot = TRUE;
+                        break;
+                    }
+                }
+            }
+            if (foundBot) {
+                /* Brief 200 ms settle so sibling USB devices finish enumerating too */
+                XhciWin98Yield(ext, 200000u);
+                xhci_poll_ports(&ext->Hc);
+                break;
+            }
+            XhciWin98Yield(ext, 100000u);
+            xhci_poll_ports(&ext->Hc);
+        }
+    }
+#endif
     XhciReleaseSyncCoreLock(ext);
     XhciSyncPdoList(ext);
     KeReleaseMutex(&ext->EnumMutex, FALSE);
@@ -2024,11 +2249,24 @@ static NTSTATUS XhciStartDevice(PXHCI_FDO_EXT ext, PIRP Irp) {
     return STATUS_SUCCESS;
 }
 
+#ifdef WIN2K
+static BOOLEAN NTAPI XhciSyncStopHw(PVOID Ctx) {
+    PXHCI_FDO_EXT ext = (PXHCI_FDO_EXT)Ctx;
+    if (ext->Hc.running) {
+        xhci_stop(&ext->Hc);
+    }
+    return TRUE;
+}
+#endif
+
 static VOID XhciCleanup(PXHCI_FDO_EXT ext, BOOLEAN isRemove) {
     ULONG i;
+    KIRQL oldIrql;
 
+    KeAcquireSpinLock(&ext->Lock, &oldIrql);
     ext->Stopping = TRUE;
     ext->Started  = FALSE;
+    KeReleaseSpinLock(&ext->Lock, oldIrql);
 
     if (ext->Takeover) {
         KeCancelTimer(&ext->HotplugTimer);
@@ -2044,16 +2282,26 @@ static VOID XhciCleanup(PXHCI_FDO_EXT ext, BOOLEAN isRemove) {
         /* Wait for any active enumeration / PnP core caller to exit */
         KeWaitForSingleObject(&ext->EnumMutex, Executive, KernelMode, FALSE, NULL);
         if (ext->Hc.running) {
-            KIRQL oldIrql;
+#ifdef WIN2K
+            if (ext->InterruptObj) {
+                KeSynchronizeExecution(ext->InterruptObj, XhciSyncStopHw, ext);
+            } else {
+                KeAcquireSpinLock(&ext->Lock, &oldIrql);
+                xhci_stop(&ext->Hc);
+                KeReleaseSpinLock(&ext->Lock, oldIrql);
+            }
+#else
             KeAcquireSpinLock(&ext->Lock, &oldIrql);
             xhci_stop(&ext->Hc);
             KeReleaseSpinLock(&ext->Lock, oldIrql);
+#endif
         }
         if (ext->InterruptObj) {
             IoDisconnectInterrupt(ext->InterruptObj);
             ext->InterruptObj = NULL;
         }
         KeRemoveQueueDpc(&ext->EvtDpc);
+        KeWaitForSingleObject(&ext->DpcIdleEvent, Executive, KernelMode, FALSE, NULL);
 
         if (ext->Hc.initialized) {
             /* Interrupts, timers, and DPCs are all stopped; call at PASSIVE_LEVEL without Lock */
@@ -2195,6 +2443,11 @@ static NTSTATUS NTAPI XhciPnp(PDEVICE_OBJECT DevObj, PIRP Irp) {
         Irp->IoStatus.Status = STATUS_SUCCESS;
         return W98PassDownIrp(ext->LowerDevice, Irp);
 
+    case IRP_MN_SURPRISE_REMOVAL:
+        XhciCleanup(ext, FALSE);
+        Irp->IoStatus.Status = STATUS_SUCCESS;
+        return W98PassDownIrp(ext->LowerDevice, Irp);
+
     case IRP_MN_REMOVE_DEVICE:
         XhciCleanup(ext, TRUE);
         IoDeleteSymbolicLink(&ext->SymLink);
@@ -2211,6 +2464,14 @@ static NTSTATUS NTAPI XhciPnp(PDEVICE_OBJECT DevObj, PIRP Irp) {
         Irp->IoStatus.Status = STATUS_SUCCESS;
         return W98PassDownIrp(ext->LowerDevice, Irp);
 
+#ifdef WIN2K
+    case IRP_MN_DEVICE_USAGE_NOTIFICATION:
+        if (sp->Parameters.UsageNotification.InPath) {
+            DevObj->Flags &= ~DO_POWER_PAGABLE;
+        }
+        return W98PassDownIrp(ext->LowerDevice, Irp);
+#endif
+
     default:
         return W98PassDownIrp(ext->LowerDevice, Irp);
     }
@@ -2218,11 +2479,49 @@ static NTSTATUS NTAPI XhciPnp(PDEVICE_OBJECT DevObj, PIRP Irp) {
 
 static NTSTATUS NTAPI XhciPower(PDEVICE_OBJECT DevObj, PIRP Irp) {
     PXHCI_COMMON_EXT common = (PXHCI_COMMON_EXT)DevObj->DeviceExtension;
+    PIO_STACK_LOCATION sp = IoGetCurrentIrpStackLocation(Irp);
     if (common->IsPdo) {
+        NTSTATUS st = STATUS_SUCCESS;
+        if (sp->MinorFunction == IRP_MN_WAIT_WAKE || sp->MinorFunction == IRP_MN_POWER_SEQUENCE) {
+            st = STATUS_NOT_SUPPORTED;
+        } else if (sp->MinorFunction == IRP_MN_SET_POWER) {
+            PoSetPowerState(DevObj, sp->Parameters.Power.Type, sp->Parameters.Power.State);
+        }
         PoStartNextPowerIrp(Irp);
-        return W98CompleteIrp(Irp, STATUS_SUCCESS, 0);
+        return W98CompleteIrp(Irp, st, 0);
+    }
+    if (sp->MinorFunction == IRP_MN_SET_POWER &&
+        ((sp->Parameters.Power.Type == DevicePowerState &&
+          sp->Parameters.Power.State.DeviceState == PowerDeviceD3) ||
+         (sp->Parameters.Power.Type == SystemPowerState &&
+          sp->Parameters.Power.State.SystemState >= PowerSystemHibernate))) {
+        PXHCI_FDO_EXT ext = (PXHCI_FDO_EXT)DevObj->DeviceExtension;
+        if (ext->Takeover && ext->Hc.running) {
+            KIRQL oldIrql;
+#ifdef WIN2K
+            if (ext->InterruptObj) {
+                KeSynchronizeExecution(ext->InterruptObj, XhciSyncStopHw, ext);
+            } else {
+                KeAcquireSpinLock(&ext->Lock, &oldIrql);
+                xhci_stop(&ext->Hc);
+                KeReleaseSpinLock(&ext->Lock, oldIrql);
+            }
+#else
+            KeAcquireSpinLock(&ext->Lock, &oldIrql);
+            xhci_stop(&ext->Hc);
+            KeReleaseSpinLock(&ext->Lock, oldIrql);
+#endif
+        }
     }
     return W98DefaultPower(((PXHCI_FDO_EXT)DevObj->DeviceExtension)->LowerDevice, Irp);
+}
+
+static NTSTATUS NTAPI XhciSystemControl(PDEVICE_OBJECT DevObj, PIRP Irp) {
+    PXHCI_COMMON_EXT common = (PXHCI_COMMON_EXT)DevObj->DeviceExtension;
+    if (common->IsPdo) {
+        return W98CompleteIrp(Irp, Irp->IoStatus.Status, Irp->IoStatus.Information);
+    }
+    return W98PassDownIrp(((PXHCI_FDO_EXT)DevObj->DeviceExtension)->LowerDevice, Irp);
 }
 
 static NTSTATUS NTAPI XhciAddDevice(PDRIVER_OBJECT DriverObject, PDEVICE_OBJECT Pdo) {
@@ -2258,6 +2557,7 @@ static NTSTATUS NTAPI XhciAddDevice(PDRIVER_OBJECT DriverObject, PDEVICE_OBJECT 
     ExInitializeWorkItem(&ext->HotplugWork, XhciHotplugWorkRoutine, ext);
     KeInitializeEvent(&ext->HotplugIdleEvent, NotificationEvent, TRUE);
     KeInitializeEvent(&ext->PipeResetDoneEvent, NotificationEvent, TRUE);
+    KeInitializeEvent(&ext->DpcIdleEvent, NotificationEvent, TRUE);
 
     ext->LowerDevice = IoAttachDeviceToDeviceStack(fdo, Pdo);
     if (!ext->LowerDevice) {
@@ -2276,7 +2576,19 @@ static VOID NTAPI XhciUnload(PDRIVER_OBJECT DriverObject) {
 }
 
 NTSTATUS NTAPI DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) {
+#ifdef WIN2K
+    if (RegistryPath && RegistryPath->Buffer && RegistryPath->Length > 0) {
+        ULONG chars = RegistryPath->Length / sizeof(WCHAR);
+        ULONG i;
+        if (chars > 127u) chars = 127u;
+        for (i = 0; i < chars; i++) {
+            g_XhciServiceRegPath[i] = RegistryPath->Buffer[i];
+        }
+        g_XhciServiceRegPath[chars] = L'\0';
+    }
+#else
     UNREFERENCED_PARAMETER(RegistryPath);
+#endif
     DriverObject->DriverExtension->AddDevice = XhciAddDevice;
     DriverObject->DriverUnload = XhciUnload;
     DriverObject->MajorFunction[IRP_MJ_CREATE] = XhciCreateClose;
@@ -2285,5 +2597,6 @@ NTSTATUS NTAPI DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING Registry
     DriverObject->MajorFunction[IRP_MJ_INTERNAL_DEVICE_CONTROL] = XhciInternalIoctl;
     DriverObject->MajorFunction[IRP_MJ_PNP] = XhciPnp;
     DriverObject->MajorFunction[IRP_MJ_POWER] = XhciPower;
+    DriverObject->MajorFunction[IRP_MJ_SYSTEM_CONTROL] = XhciSystemControl;
     return STATUS_SUCCESS;
 }

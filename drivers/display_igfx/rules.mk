@@ -17,7 +17,7 @@ IGFX_WLIB   := $(WATCOM_BIN)/wlib
 IGFX_WLINK  := PATH="$(WATCOM_BIN):$$PATH" $(WATCOM_BIN)/wlink
 IGFX_WRC    := $(WATCOM_BIN)/wrc
 
-IGFX_INCS     := -I$(WATCOM)/h/win -I$(IGFX_SRC)/ddk -I$(IGFX_SRC) -I$(WATCOM)/h
+IGFX_INCS     := -I$(WATCOM)/h/win -I$(IGFX_SRC)/ddk -I$(IGFX_SRC) -Icommon -I$(WATCOM)/h
 IGFX_VERFLAGS := -DDRV_VER_BUILD=130
 IGFX_CFLAGS16 := -q -wx -s -zu -zls -6 -fp6 -wcd=303 -zW -DVESA $(IGFX_VERFLAGS) $(IGFX_INCS)
 IGFX_CFLAGS32 := -q -wx -s -zls -mf -DVXD32 -DVESA -fpi87 -ei -oeatxhn -6s -fp6 -d0 -wcd=303 $(IGFX_VERFLAGS) $(IGFX_INCS)
@@ -74,7 +74,7 @@ $(IGFX_DRV_ASM_OBJS): $(IGFX_BUILD)/%.obj: $(IGFX_SRC)/%.asm | $(IGFX_BUILD)/dir
 	$(IGFX_WASM) -q $(IGFX_VERFLAGS) -fo=$@ $<
 
 # 32-bit PM32 ring-0 MiniVDD objects
-$(IGFX_VXD_OBJS): $(IGFX_BUILD)/%.obj: $(IGFX_SRC)/%.c $(IGFX_HDRS) | $(IGFX_BUILD)/dirs.stamp
+$(IGFX_VXD_OBJS): $(IGFX_BUILD)/%.obj: $(IGFX_SRC)/%.c $(IGFX_HDRS) common/rebios_mtrr.h | $(IGFX_BUILD)/dirs.stamp
 	$(IGFX_WCC386) $(IGFX_CFLAGS32) -fo=$@ $<
 
 # DIBENG 16-bit import library

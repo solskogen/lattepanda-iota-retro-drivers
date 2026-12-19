@@ -1,4 +1,5 @@
 build/
+build2k/
 dist/
 tests/qemu/build/
 third_party/

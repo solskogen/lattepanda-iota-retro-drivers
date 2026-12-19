@@ -1,0 +1,50 @@
+; emmc2k.inf - Windows 2000 SP4 SCSI Miniport Driver for Intel Alder Lake-N eMMC
+; Hardware: PCI\VEN_8086&DEV_54C4 (SDHCI eMMC Controller)
+
+[Version]
+Signature="$WINDOWS NT$"
+Class=SCSIAdapter
+ClassGUID={4D36E97B-E325-11CE-BFC1-08002BE10318}
+Provider=%Mfg%
+DriverVer=12/19/2026,5.1.0.0
+
+[DestinationDirs]
+DefaultDestDir=12
+Emmc.CopyFiles=12
+
+[SourceDisksNames]
+1=%DiskName%,,,
+
+[SourceDisksFiles]
+emmc2k.sys=1
+
+[Manufacturer]
+%Mfg%=IntelEmmc
+
+[IntelEmmc]
+%PCI\VEN_8086&DEV_54C4.DeviceDesc%=Emmc.Install,PCI\VEN_8086&DEV_54C4
+
+[Emmc.Install]
+CopyFiles=Emmc.CopyFiles
+
+[Emmc.CopyFiles]
+emmc2k.sys
+
+[Emmc.Install.Services]
+AddService=emmc2k,0x00000002,Emmc.ServiceInst
+
+[Emmc.ServiceInst]
+ServiceType=1
+StartType=0
+ErrorControl=1
+LoadOrderGroup=SCSI Miniport
+ServiceBinary=%12%\emmc2k.sys
+AddReg=Emmc.PnP
+
+[Emmc.PnP]
+HKR,"Parameters\PnpInterface","5",0x00010001,1
+
+[Strings]
+Mfg="LattePanda Iota Win2k Project (Intel eMMC)"
+DiskName="LattePanda Iota Windows 2000 Driver Disk"
+PCI\VEN_8086&DEV_54C4.DeviceDesc="Intel Alder Lake-N eMMC SDHCI Controller (Win2k)"

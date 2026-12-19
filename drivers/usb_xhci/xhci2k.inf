@@ -1,0 +1,52 @@
+; xhci2k.inf - Windows 2000 SP4 Monolithic WDM xHCI 1.2 USB Host Stack
+; Hardware: PCI\VEN_8086&DEV_54ED (Intel Alder Lake-N PCH USB 3.2 Gen 2x1 xHCI)
+
+[Version]
+Signature="$WINDOWS NT$"
+Class=USB
+ClassGUID={36FC9E60-C465-11CF-8056-444553540000}
+Provider=%Mfg%
+DriverVer=12/19/2026,5.2.0.0
+
+[DestinationDirs]
+DefaultDestDir=12
+Xhci.CopyFiles=12
+
+[SourceDisksNames]
+1=%DiskName%,,,
+
+[SourceDisksFiles]
+xhci2k.sys=1
+
+[Manufacturer]
+%Mfg%=IntelXhci
+
+[IntelXhci]
+%PCI\VEN_8086&DEV_54ED.DeviceDesc%=Xhci.Install,PCI\VEN_8086&DEV_54ED
+
+[Xhci.Install]
+CopyFiles=Xhci.CopyFiles
+AddReg=Xhci.AddReg
+
+[Xhci.CopyFiles]
+xhci2k.sys
+
+[Xhci.AddReg]
+; 0 = passive monitor mode (default, safe when booting from USB via ReBIOS legacy emulation).
+; 1 = monolithic xHCI host stack takeover (internal disk boot only).
+HKR,,EnableXhciTakeover,0x00010001,0
+
+[Xhci.Install.Services]
+AddService=xhci2k,0x00000002,Xhci.Service
+
+[Xhci.Service]
+ServiceType=1
+StartType=3
+ErrorControl=1
+LoadOrderGroup=Base
+ServiceBinary=%12%\xhci2k.sys
+
+[Strings]
+Mfg="LattePanda Iota Win2k Project (Intel xHCI)"
+DiskName="LattePanda Iota Windows 2000 Driver Disk"
+PCI\VEN_8086&DEV_54ED.DeviceDesc="Intel Alder Lake-N PCH USB 3.2 xHCI Host Controller (Win2k)"

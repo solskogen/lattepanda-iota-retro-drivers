@@ -1,0 +1,55 @@
+; r8168_2k.inf - Windows 2000 SP4 NDIS 5.0 Miniport Driver for Realtek RTL8168h
+; Hardware: PCI\VEN_10EC&DEV_8168 (LattePanda Iota onboard GbE)
+
+[Version]
+Signature="$WINDOWS NT$"
+Class=Net
+ClassGUID={4D36E972-E325-11CE-BFC1-08002BE10318}
+Provider=%Mfg%
+DriverVer=12/19/2026,5.1.0.0
+
+[DestinationDirs]
+DefaultDestDir=12
+R8168.CopyFiles=12
+
+[SourceDisksNames]
+1=%DiskName%,,,
+
+[SourceDisksFiles]
+r8168_2k.sys=1
+
+[Manufacturer]
+%Mfg%=Realtek
+
+[Realtek]
+%RTL8168.DeviceDesc%=R8168.ndi, PCI\VEN_10EC&DEV_8168&REV_15
+%RTL8168.DeviceDesc%=R8168.ndi, PCI\VEN_10EC&DEV_8168
+
+[R8168.ndi]
+Characteristics=0x84
+BusType=5
+AddReg=R8168.ndi.reg
+CopyFiles=R8168.CopyFiles
+
+[R8168.ndi.reg]
+HKR,Ndi,Service,0,"r8168_2k"
+HKR,Ndi\Interfaces,UpperRange,0,"ndis5"
+HKR,Ndi\Interfaces,LowerRange,0,"ethernet"
+
+[R8168.CopyFiles]
+r8168_2k.sys,,,2
+
+[R8168.ndi.Services]
+AddService=r8168_2k,2,R8168.Service
+
+[R8168.Service]
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%12%\r8168_2k.sys
+LoadOrderGroup=NDIS
+
+[Strings]
+Mfg="LattePanda Iota Win2k Project (Realtek RTL8168h)"
+DiskName="LattePanda Iota Windows 2000 Driver Disk"
+RTL8168.DeviceDesc="Realtek PCIe GbE Family Controller (RTL8168h, Win2k)"

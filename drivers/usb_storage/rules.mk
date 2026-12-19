@@ -2,6 +2,21 @@
 
 TARGETS  += $(DIST)/usbsto98.sys $(DIST)/usbmsc98.pdr
 INF_SRCS += drivers/usb_storage/lpiota_usb_periph.inf drivers/usb_storage/usbstor98.inf
+TARGETS2K  += $(DIST2K)/usbsto2k.sys
+INF_SRCS2K += drivers/usb_storage/lpiota_usb_periph2k.inf drivers/usb_storage/usbsto2k.inf
+
+$(DIST2K)/usbsto2k.sys: drivers/usb_storage/usbstor2k.c \
+                        common/win98_wdm.h \
+                        common/win98_usbd_helper.h \
+                        common/hwcore/usb_bot.h \
+                        $(BUILD2K)/hwcore/usb_bot.o \
+                        $(OSAL_W2K) \
+                        $(CRT_OBJ) \
+                        tools/pe_fixup.py | dirs2k
+	$(CC) $(CFLAGS_DRV2K) -c $< -o $(BUILD2K)/usbstor2k.o
+	$(CC) $(LDFLAGS_SYS2K) $(BUILD2K)/usbstor2k.o $(BUILD2K)/hwcore/usb_bot.o $(OSAL_W2K) $(CRT_OBJ) \
+	      -lntoskrnl -lhal -o $@
+	$(PYTHON) tools/pe_fixup.py --win2k $@
 
 $(DIST)/usbsto98.sys: drivers/usb_storage/usbstor98.c \
                        drivers/usb_storage/usbmsc_bridge.h \

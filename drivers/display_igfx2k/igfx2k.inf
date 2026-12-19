@@ -1,0 +1,59 @@
+; igfx2k.inf - Windows 2000 SP4 Video Miniport Driver for Intel Alder Lake-N Graphics
+; Device: PCI\VEN_8086&DEV_46D4 (LattePanda Iota, Intel N150)
+; Pairs igfx2k.sys (videoprt.sys) with Windows 2000's in-box framebuf.dll.
+
+[Version]
+Signature="$WINDOWS NT$"
+Class=Display
+ClassGUID={4D36E968-E325-11CE-BFC1-08002BE10318}
+Provider=%Mfg%
+DriverVer=12/19/2026,5.2026.0.2
+
+[DestinationDirs]
+DefaultDestDir=12
+Igfx2k.Copy=12
+
+[SourceDisksNames]
+1=%DiskName%,,,
+
+[SourceDisksFiles]
+igfx2k.sys=1
+
+[Manufacturer]
+%Mfg%=IntelGfx
+
+[IntelGfx]
+%Igfx2k.DeviceDesc%=Igfx2k.Install, PCI\VEN_8086&DEV_46D4
+
+[Igfx2k.Install]
+CopyFiles=Igfx2k.Copy
+
+[Igfx2k.Copy]
+igfx2k.sys,,,0x00000004
+
+[Igfx2k.Install.SoftwareSettings]
+AddReg=Igfx2k.SoftwareSettings
+
+[Igfx2k.SoftwareSettings]
+HKR,,InstalledDisplayDrivers,%REG_MULTI_SZ%,framebuf
+HKR,,VgaCompatible,%REG_DWORD%,0
+HKR,,DefaultSettings.BitsPerPel,%REG_DWORD%,32
+HKR,,DefaultSettings.XResolution,%REG_DWORD%,1920
+HKR,,DefaultSettings.YResolution,%REG_DWORD%,1080
+
+[Igfx2k.Install.Services]
+AddService=igfx2k,0x00000002,Igfx2k.ServiceInst
+
+[Igfx2k.ServiceInst]
+ServiceType=1
+StartType=3
+ErrorControl=0
+LoadOrderGroup=Video
+ServiceBinary=%12%\igfx2k.sys
+
+[Strings]
+Mfg="LattePanda Iota Win2k Project (Intel Graphics)"
+DiskName="LattePanda Iota Windows 2000 Driver Disk"
+Igfx2k.DeviceDesc="Intel Alder Lake-N VBE/GOP Display Adapter (Win2k)"
+REG_MULTI_SZ=0x00010000
+REG_DWORD=0x00010001

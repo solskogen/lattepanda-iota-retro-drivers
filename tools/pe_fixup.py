@@ -34,7 +34,7 @@ def compute_pe_checksum(data: bytes, checksum_offset: int) -> int:
     return (total + orig_len) & 0xFFFFFFFF
 
 
-def fixup_pe(path: str, gui: bool = False, dll: bool = False) -> None:
+def fixup_pe(path: str, gui: bool = False, dll: bool = False, win2k: bool = False) -> None:
     with open(path, "rb") as f:
         buf = bytearray(f.read())
 
@@ -71,10 +71,11 @@ def fixup_pe(path: str, gui: bool = False, dll: bool = False) -> None:
     if magic != 0x010B:
         raise ValueError(f"{path}: Expected PE32 magic 0x010b, got 0x{magic:04x}")
 
+    ver_major = 5 if win2k else 4
     # MajorOSVersion (+40), MinorOSVersion (+42)
-    struct.pack_into("<HH", buf, opt_off + 40, 4, 0)
+    struct.pack_into("<HH", buf, opt_off + 40, ver_major, 0)
     # MajorSubsystemVersion (+48), MinorSubsystemVersion (+50)
-    struct.pack_into("<HH", buf, opt_off + 48, 4, 0)
+    struct.pack_into("<HH", buf, opt_off + 48, ver_major, 0)
     # Subsystem (+68) = IMAGE_SUBSYSTEM_WINDOWS_GUI (2) or IMAGE_SUBSYSTEM_NATIVE (1)
     struct.pack_into("<H", buf, opt_off + 68, 2 if (gui or dll) else 1)
     # DllCharacteristics (+70) = 0 for clean Win98 PELDR loading
@@ -94,17 +95,23 @@ def main() -> int:
     args = sys.argv[1:]
     gui = False
     dll = False
-    if args and args[0] == "--gui":
-        gui = True
-        args = args[1:]
-    elif args and args[0] == "--dll":
-        dll = True
-        args = args[1:]
+    win2k = False
+    while args and args[0].startswith("--"):
+        opt = args.pop(0)
+        if opt == "--gui":
+            gui = True
+        elif opt == "--dll":
+            dll = True
+        elif opt == "--win2k":
+            win2k = True
+        else:
+            print(f"Unknown option: {opt}", file=sys.stderr)
+            return 1
     if not args:
-        print("Usage: pe_fixup.py [--gui|--dll] <binary> [...]", file=sys.stderr)
+        print("Usage: pe_fixup.py [--gui|--dll] [--win2k] <binary> [...]", file=sys.stderr)
         return 1
     for path in args:
-        fixup_pe(path, gui=gui, dll=dll)
+        fixup_pe(path, gui=gui, dll=dll, win2k=win2k)
     return 0
 
 

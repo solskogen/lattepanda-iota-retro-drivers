@@ -245,6 +245,10 @@ static NTSTATUS NTAPI GpioPower(PDEVICE_OBJECT DevObj, PIRP Irp) {
     return W98DefaultPower(((PGPIO_DEV_EXT)DevObj->DeviceExtension)->LowerDevice, Irp);
 }
 
+static NTSTATUS NTAPI GpioSystemControl(PDEVICE_OBJECT DevObj, PIRP Irp) {
+    return W98PassDownIrp(((PGPIO_DEV_EXT)DevObj->DeviceExtension)->LowerDevice, Irp);
+}
+
 static NTSTATUS NTAPI GpioAddDevice(PDRIVER_OBJECT DriverObject, PDEVICE_OBJECT Pdo) {
     UNICODE_STRING devName, symLink;
     PDEVICE_OBJECT fdo = NULL;
@@ -284,5 +288,6 @@ NTSTATUS NTAPI DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING Registry
     DriverObject->MajorFunction[IRP_MJ_DEVICE_CONTROL] = GpioDeviceControl;
     DriverObject->MajorFunction[IRP_MJ_PNP] = GpioPnp;
     DriverObject->MajorFunction[IRP_MJ_POWER] = GpioPower;
+    DriverObject->MajorFunction[IRP_MJ_SYSTEM_CONTROL] = GpioSystemControl;
     return STATUS_SUCCESS;
 }

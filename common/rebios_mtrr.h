@@ -1,0 +1,203 @@
+/*
+ * rebios_mtrr.h - Shared ReBIOS Write-Combining (MT_WC) MTRR Solver
+ *
+ * Pure freestanding C89 header shared by:
+ *   - Windows 98 / 98SE MiniVDD: drivers/display_igfx/vxd_vesa.c (OpenWatcom v2)
+ *   - Windows 2000 Video Miniport: drivers/display_igfx2k/igfx2k.c (MinGW-w64)
+ *
+ * Converts ReBIOS's default DEF_TYPE=WB + MT_UC PCI-hole MTRRs into a valid
+ * <= var_cnt configuration that assigns MT_WB to [0, tolud), MT_WC to the
+ * linear framebuffer, and MT_UC to the rest of the PCI hole so ReBIOS EPT
+ * flips the framebuffer leaves to MT_WC (~50x-150x write speedup).
+ */
+
+#ifndef _REBIOS_MTRR_H_
+#define _REBIOS_MTRR_H_
+
+#define REBIOS_MSR_MTRRCAP     0x000000FEUL
+#define REBIOS_MSR_MTRR_DEF    0x000002FFUL
+#define REBIOS_MSR_MTRR_BASE0  0x00000200UL
+
+#define REBIOS_MTRR_TYPE_UC    0UL
+#define REBIOS_MTRR_TYPE_WC    1UL
+#define REBIOS_MTRR_TYPE_WB    6UL
+
+#define REBIOS_MTRR_DEF_FE     (1UL << 10)
+#define REBIOS_MTRR_DEF_E      (1UL << 11)
+#define REBIOS_MTRR_MASK_VALID (1UL << 11)
+
+typedef struct _rebios_mtrr_plan_t
+{
+	unsigned long base[16];
+	unsigned long size[16];
+	unsigned long type[16];
+	unsigned long count;
+	unsigned long def_type;
+} rebios_mtrr_plan_t;
+
+static __inline unsigned long rebios_mtrr_mask_to_size(unsigned long mask_lo)
+{
+	return 0UL - (mask_lo & 0xFFFFF000UL);
+}
+
+static __inline unsigned long rebios_mtrr_size_to_mask_lo(unsigned long size)
+{
+	return ((~(size - 1UL)) & 0xFFFFF000UL) | REBIOS_MTRR_MASK_VALID;
+}
+
+static int rebios_mtrr_append_range(
+	unsigned long start,
+	unsigned long end,
+	unsigned long type,
+	rebios_mtrr_plan_t *p,
+	unsigned long max_cnt)
+{
+	unsigned long cur = start;
+
+	if (start == end)
+	{
+		return 1;
+	}
+	if (end != 0UL && end < start)
+	{
+		return 0;
+	}
+	for (;;)
+	{
+		unsigned long rem = (end == 0UL) ? (0UL - cur) : (end - cur);
+		unsigned long blk = 0x80000000UL;
+		while (blk > rem || (cur & (blk - 1UL)) != 0UL)
+		{
+			blk >>= 1;
+		}
+		if (blk < 0x1000UL || p->count >= max_cnt)
+		{
+			return 0;
+		}
+		p->base[p->count] = cur;
+		p->size[p->count] = blk;
+		p->type[p->count] = type;
+		p->count++;
+		cur += blk;
+		if (end == 0UL)
+		{
+			if (cur == 0UL) break;
+		}
+		else if (cur >= end)
+		{
+			break;
+		}
+	}
+	return 1;
+}
+
+static int rebios_mtrr_solve(
+	unsigned long tolud,
+	unsigned long fb_base,
+	unsigned long cov,
+	unsigned long var_cnt,
+	rebios_mtrr_plan_t *best)
+{
+	unsigned long fb_end;
+	unsigned long align;
+	int have_best = 0;
+	rebios_mtrr_plan_t cand;
+
+	if (cov < 0x1000UL || fb_base < tolud)
+	{
+		return 0;
+	}
+	if (fb_base > (0xFFFFFFFFUL - cov) && (fb_base + cov) != 0UL)
+	{
+		return 0;
+	}
+	fb_end = fb_base + cov;
+
+	/* Plan 1: Additive WB [0, tolud) + WC [fb_base, fb_end), DEF_TYPE = UC */
+	cand.count = 0UL;
+	cand.def_type = REBIOS_MTRR_TYPE_UC;
+	if (rebios_mtrr_append_range(0UL, tolud, REBIOS_MTRR_TYPE_WB, &cand, var_cnt) &&
+	    rebios_mtrr_append_range(fb_base, fb_end, REBIOS_MTRR_TYPE_WC, &cand, var_cnt))
+	{
+		*best = cand;
+		have_best = 1;
+	}
+
+	/* Plan 2: Additive WB [0, wb_top) + subtractive UC [tolud, wb_top) + WC [fb_base, fb_end), DEF_TYPE = UC */
+	for (align = 0x01000000UL; align <= 0x40000000UL; align <<= 1)
+	{
+		unsigned long wb_top = (tolud + (align - 1UL)) & ~(align - 1UL);
+		if (wb_top > tolud && wb_top <= fb_base)
+		{
+			cand.count = 0UL;
+			cand.def_type = REBIOS_MTRR_TYPE_UC;
+			if (rebios_mtrr_append_range(0UL, wb_top, REBIOS_MTRR_TYPE_WB, &cand, var_cnt) &&
+			    rebios_mtrr_append_range(tolud, wb_top, REBIOS_MTRR_TYPE_UC, &cand, var_cnt) &&
+			    rebios_mtrr_append_range(fb_base, fb_end, REBIOS_MTRR_TYPE_WC, &cand, var_cnt))
+			{
+				if (!have_best || cand.count < best->count)
+				{
+					*best = cand;
+					have_best = 1;
+				}
+			}
+		}
+	}
+
+	/* Plan 3: Subtractive hole-splitting UC [tolud, fb_base) + WC [fb_base, fb_end) + UC [fb_end, 4 GiB), DEF_TYPE = WB */
+	cand.count = 0UL;
+	cand.def_type = REBIOS_MTRR_TYPE_WB;
+	if (rebios_mtrr_append_range(tolud, fb_base, REBIOS_MTRR_TYPE_UC, &cand, var_cnt) &&
+	    rebios_mtrr_append_range(fb_base, fb_end, REBIOS_MTRR_TYPE_WC, &cand, var_cnt) &&
+	    (fb_end == 0UL || rebios_mtrr_append_range(fb_end, 0UL, REBIOS_MTRR_TYPE_UC, &cand, var_cnt)))
+	{
+		if (!have_best || cand.count < best->count)
+		{
+			*best = cand;
+			have_best = 1;
+		}
+	}
+
+	return have_best;
+}
+
+static int rebios_mtrr_solve_with_fallback(
+	unsigned long tolud,
+	unsigned long fb_base,
+	unsigned long fb_size,
+	unsigned long fb_min_size,
+	unsigned long var_cnt,
+	rebios_mtrr_plan_t *best,
+	unsigned long *chosen_cov_out)
+{
+	unsigned long full_cov = fb_size & ~0xFFFUL;
+
+	if (rebios_mtrr_solve(tolud, fb_base, full_cov, var_cnt, best))
+	{
+		if (chosen_cov_out) *chosen_cov_out = full_cov;
+		return 1;
+	}
+	if (fb_min_size > 0UL && fb_min_size <= 0xFFE00000UL)
+	{
+		unsigned long cov2 = (fb_min_size + 0x1FFFFFUL) & ~0x1FFFFFUL;
+		if (cov2 > full_cov) cov2 = full_cov;
+		if (rebios_mtrr_solve(tolud, fb_base, cov2, var_cnt, best))
+		{
+			if (chosen_cov_out) *chosen_cov_out = cov2;
+			return 1;
+		}
+	}
+	if (fb_min_size > 0UL && fb_min_size <= 0xFFF00000UL)
+	{
+		unsigned long cov3 = (fb_min_size + 0xFFFFFUL) & ~0xFFFFFUL;
+		if (cov3 > full_cov) cov3 = full_cov;
+		if (rebios_mtrr_solve(tolud, fb_base, cov3, var_cnt, best))
+		{
+			if (chosen_cov_out) *chosen_cov_out = cov3;
+			return 1;
+		}
+	}
+	return 0;
+}
+
+#endif /* _REBIOS_MTRR_H_ */

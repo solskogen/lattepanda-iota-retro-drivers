@@ -323,6 +323,10 @@ static NTSTATUS NTAPI SpiPower(PDEVICE_OBJECT DevObj, PIRP Irp) {
     return W98DefaultPower(((PSPIINT_DEV_EXT)DevObj->DeviceExtension)->LowerDevice, Irp);
 }
 
+static NTSTATUS NTAPI SpiSystemControl(PDEVICE_OBJECT DevObj, PIRP Irp) {
+    return W98PassDownIrp(((PSPIINT_DEV_EXT)DevObj->DeviceExtension)->LowerDevice, Irp);
+}
+
 static NTSTATUS NTAPI SpiAddDevice(PDRIVER_OBJECT DriverObject, PDEVICE_OBJECT Pdo) {
     UNICODE_STRING devName, symLink;
     PDEVICE_OBJECT fdo = NULL;
@@ -361,5 +365,6 @@ NTSTATUS NTAPI DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING Registry
     DriverObject->MajorFunction[IRP_MJ_DEVICE_CONTROL] = SpiDeviceControl;
     DriverObject->MajorFunction[IRP_MJ_PNP] = SpiPnp;
     DriverObject->MajorFunction[IRP_MJ_POWER] = SpiPower;
+    DriverObject->MajorFunction[IRP_MJ_SYSTEM_CONTROL] = SpiSystemControl;
     return STATUS_SUCCESS;
 }

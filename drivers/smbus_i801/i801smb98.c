@@ -238,6 +238,10 @@ static NTSTATUS NTAPI SmbPower(PDEVICE_OBJECT DevObj, PIRP Irp) {
     return W98DefaultPower(ext->LowerDevice, Irp);
 }
 
+static NTSTATUS NTAPI SmbSystemControl(PDEVICE_OBJECT DevObj, PIRP Irp) {
+    return W98PassDownIrp(((PI801_DEV_EXT)DevObj->DeviceExtension)->LowerDevice, Irp);
+}
+
 static NTSTATUS NTAPI SmbAddDevice(PDRIVER_OBJECT DriverObject, PDEVICE_OBJECT Pdo) {
     UNICODE_STRING devName, symLink;
     PDEVICE_OBJECT fdo = NULL;
@@ -282,5 +286,6 @@ NTSTATUS NTAPI DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING Registry
     DriverObject->MajorFunction[IRP_MJ_DEVICE_CONTROL] = SmbDeviceControl;
     DriverObject->MajorFunction[IRP_MJ_PNP] = SmbPnp;
     DriverObject->MajorFunction[IRP_MJ_POWER] = SmbPower;
+    DriverObject->MajorFunction[IRP_MJ_SYSTEM_CONTROL] = SmbSystemControl;
     return STATUS_SUCCESS;
 }

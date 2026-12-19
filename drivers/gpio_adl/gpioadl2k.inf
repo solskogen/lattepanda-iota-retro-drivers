@@ -1,0 +1,44 @@
+; gpioadl2k.inf - Windows 2000 SP4 WDM Driver for Intel Alder Lake-N GPIO (INTC1057)
+
+[Version]
+Signature="$WINDOWS NT$"
+Class=System
+ClassGUID={4D36E97D-E325-11CE-BFC1-08002BE10318}
+Provider=%Mfg%
+DriverVer=12/19/2026,5.1.0.0
+
+[DestinationDirs]
+DefaultDestDir=12
+Gpio.CopyFiles=12
+
+[SourceDisksNames]
+1=%DiskName%,,,
+
+[SourceDisksFiles]
+gpio2k.sys=1
+
+[Manufacturer]
+%Mfg%=IntelGpio
+
+[IntelGpio]
+%ACPI\INTC1057.DeviceDesc%=Gpio.Install,ACPI\INTC1057
+
+[Gpio.Install]
+CopyFiles=Gpio.CopyFiles
+
+[Gpio.CopyFiles]
+gpio2k.sys
+
+[Gpio.Install.Services]
+AddService=gpio2k,0x00000002,Gpio.Service
+
+[Gpio.Service]
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%12%\gpio2k.sys
+
+[Strings]
+Mfg="LattePanda Iota Win2k Project (Intel GPIO)"
+DiskName="LattePanda Iota Windows 2000 Driver Disk"
+ACPI\INTC1057.DeviceDesc="Intel Alder Lake-N PCH GPIO Controller (INTC1057)"

@@ -405,6 +405,10 @@ static NTSTATUS NTAPI MeiPower(PDEVICE_OBJECT DevObj, PIRP Irp) {
     return W98DefaultPower(((PMEI_DEV_EXT)DevObj->DeviceExtension)->LowerDevice, Irp);
 }
 
+static NTSTATUS NTAPI MeiSystemControl(PDEVICE_OBJECT DevObj, PIRP Irp) {
+    return W98PassDownIrp(((PMEI_DEV_EXT)DevObj->DeviceExtension)->LowerDevice, Irp);
+}
+
 static NTSTATUS NTAPI MeiAddDevice(PDRIVER_OBJECT DriverObject, PDEVICE_OBJECT Pdo) {
     UNICODE_STRING devName, symLink;
     PDEVICE_OBJECT fdo = NULL;
@@ -444,5 +448,6 @@ NTSTATUS NTAPI DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING Registry
     DriverObject->MajorFunction[IRP_MJ_DEVICE_CONTROL] = MeiDeviceControl;
     DriverObject->MajorFunction[IRP_MJ_PNP] = MeiPnp;
     DriverObject->MajorFunction[IRP_MJ_POWER] = MeiPower;
+    DriverObject->MajorFunction[IRP_MJ_SYSTEM_CONTROL] = MeiSystemControl;
     return STATUS_SUCCESS;
 }

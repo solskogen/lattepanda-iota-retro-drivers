@@ -1,0 +1,82 @@
+; hda2k.inf - Windows 2000 SP4 WDM PortCls HD Audio Driver for LattePanda Iota
+; Hardware: Intel Alder Lake-N PCH HD Audio (8086:54C8) + Realtek ALC269VC (SUBSYS_1C6C1249)
+
+[Version]
+Signature="$WINDOWS NT$"
+Class=MEDIA
+ClassGUID={4D36E96C-E325-11CE-BFC1-08002BE10318}
+Provider=%Mfg%
+DriverVer=12/19/2026,5.1.0.0
+
+[DestinationDirs]
+DefaultDestDir=12
+Hda.CopyFiles=12
+
+[SourceDisksNames]
+222=%DiskName%,,,
+
+[SourceDisksFiles]
+hda2k.sys=222
+
+[Manufacturer]
+%Mfg%=IntelHda
+
+[IntelHda]
+%HDA.DeviceDesc%=Hda.Install,PCI\VEN_8086&DEV_54C8&SUBSYS_1C6C1249
+%HDA.DeviceDesc%=Hda.Install,PCI\VEN_8086&DEV_54C8
+
+[Hda.Install]
+Include=ks.inf,wdmaudio.inf
+Needs=KS.Registration,WDMAUDIO.Registration
+CopyFiles=Hda.CopyFiles
+AddReg=Hda.AddReg
+
+[Hda.CopyFiles]
+hda2k.sys
+
+[Hda.AddReg]
+HKR,,AssociatedFilters,,"wdmaud,swmidi,redbook"
+HKR,,Driver,,hda2k.sys
+HKR,,NTMPDriver,,"hda2k.sys"
+HKR,Drivers,SubClasses,,"wave,mixer"
+HKR,Drivers\wave\wdmaud.drv,Driver,,wdmaud.drv
+HKR,Drivers\mixer\wdmaud.drv,Driver,,wdmaud.drv
+HKR,Drivers\wave\wdmaud.drv,Description,,%HDA.DeviceDesc%
+HKR,Drivers\mixer\wdmaud.drv,Description,,%HDA.DeviceDesc%
+
+[Hda.Install.Interfaces]
+AddInterface={6994AD04-93EF-11D0-A3CC-00A0C9223196},"Wave",Hda.Interface.Wave
+AddInterface={65E8773E-8F56-11D0-A3B9-00A0C9223196},"Wave",Hda.Interface.Wave
+AddInterface={65E8773D-8F56-11D0-A3B9-00A0C9223196},"Wave",Hda.Interface.Wave
+AddInterface={6994AD04-93EF-11D0-A3CC-00A0C9223196},"Topology",Hda.Interface.Topo
+AddInterface={DDA54A40-1E4C-11D1-A050-405705C10000},"Topology",Hda.Interface.Topo
+
+[Hda.Interface.Wave]
+AddReg=Hda.Interface.Wave.AddReg
+
+[Hda.Interface.Wave.AddReg]
+HKR,,FriendlyName,,%HDA.WaveName%
+HKR,,CLSID,,{17CCA71B-ECD7-11D0-B908-00A0C9223196}
+
+[Hda.Interface.Topo]
+AddReg=Hda.Interface.Topo.AddReg
+
+[Hda.Interface.Topo.AddReg]
+HKR,,FriendlyName,,%HDA.TopoName%
+HKR,,CLSID,,{17CCA71B-ECD7-11D0-B908-00A0C9223196}
+
+[Hda.Install.Services]
+AddService=hda2k,0x00000002,Hda.ServiceInst
+
+[Hda.ServiceInst]
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%12%\hda2k.sys
+
+[Strings]
+Mfg="LattePanda Iota Win2k Project (Intel HDA + Realtek ALC269VC)"
+DiskName="LattePanda Iota Windows 2000 Driver Disk"
+HDA.DeviceDesc="Intel Alder Lake-N High Definition Audio (Realtek ALC269VC)"
+HDA.WaveName="LattePanda Iota HD Audio Wave"
+HDA.TopoName="LattePanda Iota HD Audio Mixer"

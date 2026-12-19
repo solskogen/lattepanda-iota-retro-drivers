@@ -1,0 +1,26 @@
+; lpiota_usb_periph2k.inf - Windows 2000 SP4 USB Billboard Stub INF
+; USB mass storage (e.g. 090C:1000, 05E3:0761) is intentionally NOT claimed here
+; so Windows 2000's in-box usbstor.sys binds via USB\Class_08&SubClass_06&Prot_50.
+; External hubs are handled internally by xhci2k.sys (hub PDOs suppressed on Win2k).
+
+[Version]
+Signature="$WINDOWS NT$"
+Class=USB
+ClassGUID={36FC9E60-C465-11CF-8056-444553540000}
+Provider=%Mfg%
+DriverVer=12/19/2026,5.1.0.0
+
+[Manufacturer]
+%Mfg%=UsbPeripherals
+
+[UsbPeripherals]
+%USB\VID_0BDA&PID_5418.DeviceDesc%=BillboardStub.Install,USB\VID_0BDA&PID_5418
+
+[BillboardStub.Install]
+
+[BillboardStub.Install.Services]
+AddService=,2
+
+[Strings]
+Mfg="LattePanda Iota Win2k Project (USB)"
+USB\VID_0BDA&PID_5418.DeviceDesc="Realtek USB Type-C Billboard Device"

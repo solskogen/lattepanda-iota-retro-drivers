@@ -14,7 +14,7 @@ Verifies:
       * Valid MZ+LE headers, VxD module flags, zero imports, OBJ_EXECUTABLE|OBJ_BIG
         with base=0, valid Entry Table ordinal 1 DDB (SDK=0x0400, DDB_Name, Control)
   - INF files:
-      * Every referenced driver file (including igfx98.inf drv/minivdd) exists in dist/
+      * Every referenced driver file (including igfx98.inf drv/minivdd) exists in dist/win98/
       * Every hardware PCI/USB/ACPI ID present on this LattePanda Iota is covered
 """
 
@@ -764,7 +764,7 @@ def verify_infs(dist_dir):
     top_infs = sorted(glob.glob(os.path.join(dist_dir, "*.inf")))
     all_infs = sorted(glob.glob(os.path.join(dist_dir, "**", "*.inf"), recursive=True))
     if not top_infs:
-        return ["No INF files found in dist/"]
+        return [f"No INF files found in {dist_dir}"]
 
     top_files = {f.lower() for f in os.listdir(dist_dir)}
     top_hwids = {}  # hwid_upper -> list of rel inf paths
@@ -817,7 +817,7 @@ def verify_infs(dist_dir):
                         if not is_valid_dos_83(ref):
                             errors.append(f"{rel_inf}: HKR,DEFAULT reference '{ref}' violates DOS 8.3")
                         if ref not in top_files:
-                            errors.append(f"{rel_inf}: HKR,DEFAULT references missing '{ref}' in dist/")
+                            errors.append(f"{rel_inf}: HKR,DEFAULT references missing '{ref}' in {dist_dir}")
                 m_drv = re.match(r'^HKR,,(?:NTMPDriver|PortDriver),,\s*"?([^"\r\n]+)"?', st, flags=re.IGNORECASE)
                 if m_drv:
                     for part in m_drv.group(1).split(","):
@@ -826,7 +826,7 @@ def verify_infs(dist_dir):
                             if not is_valid_dos_83(ref):
                                 errors.append(f"{rel_inf}: Driver entry '{ref}' violates DOS 8.3")
                             if ref not in top_files and ref not in INBOX_DRIVER_FILES:
-                                errors.append(f"{rel_inf}: Driver entry references missing '{ref}' in dist/")
+                                errors.append(f"{rel_inf}: Driver entry references missing '{ref}' in {dist_dir}")
                 # Collect HWIDs from non-[Strings] sections (and exclude HKR,Ndi,DeviceID informational lines)
                 if cur_sec != "strings" and not st.upper().startswith("HKR,"):
                     for hwid in HWID_RE.findall(st):
