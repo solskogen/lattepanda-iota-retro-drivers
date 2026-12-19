@@ -7,7 +7,7 @@ Signature="$WINDOWS NT$"
 Class=Display
 ClassGUID={4D36E968-E325-11CE-BFC1-08002BE10318}
 Provider=%Mfg%
-DriverVer=12/19/2026,5.2026.0.2
+DriverVer=12/19/2026,5.2026.0.3
 
 [DestinationDirs]
 DefaultDestDir=12

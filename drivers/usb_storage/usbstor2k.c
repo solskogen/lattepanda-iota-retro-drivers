@@ -34,6 +34,7 @@
 #undef SCSI_SENSE_UNIT_ATTENTION
 #undef SCSI_SENSE_DATA_PROTECT
 #undef SCSI_SENSE_ABORTED_COMMAND
+#include "../../common/hwcore/osal.h"
 #include "../../common/hwcore/usb_bot.h"
 
 /* Exact Windows 2000 SP4 x86 STORAGE_ADAPTER_DESCRIPTOR size (32 bytes incl. tail padding; excludes Win8+ fields) */
@@ -139,6 +140,12 @@ typedef struct _USBSTO2K_FDO_EXT {
     BOOLEAN             PoweredDown;
 
     usb_bot_dev_t       Bot;
+
+    /* Page-aligned contiguous DMA bounce buffers (eliminates unaligned SG TRBs) */
+    PUCHAR              BounceBuf;
+    uint64_t            BouncePhys;
+    PUCHAR              SmallBounceBuf;
+    uint64_t            SmallBouncePhys;
 
     /* Dedicated worker thread (safe for pagefile.sys I/O) */
     KSPIN_LOCK          QueueLock;
@@ -332,19 +339,34 @@ static int Stor2kMapUrbResult(NTSTATUS status, USBD_STATUS urbStatus,
     return USB_BOT_XFER_ERROR;
 }
 
+static BOOLEAN Stor2kIsInBounce(const USBSTO2K_FDO_EXT *ext, const void *buf, uint32_t len) {
+    const UCHAR *p = (const UCHAR *)buf;
+    if (!ext->BounceBuf || !buf) {
+        return FALSE;
+    }
+    return (p >= ext->BounceBuf &&
+            len <= USBSTO2K_MAX_XFER_BYTES &&
+            (ULONG)(p - ext->BounceBuf) <= USBSTO2K_MAX_XFER_BYTES - len) ? TRUE : FALSE;
+}
+
 static int Bot2kBulkOut(void *ctx, const void *buf, uint32_t len, uint32_t *actual) {
     PUSBSTO2K_FDO_EXT ext = (PUSBSTO2K_FDO_EXT)ctx;
     struct _URB_BULK_OR_INTERRUPT_TRANSFER urb;
+    PVOID xferBuf = (PVOID)buf;
     NTSTATUS status;
 
     if (actual) *actual = 0;
+    if (len > 0 && len <= 4096u && ext->SmallBounceBuf && !Stor2kIsInBounce(ext, buf, len)) {
+        RtlCopyMemory(ext->SmallBounceBuf, buf, len);
+        xferBuf = ext->SmallBounceBuf;
+    }
     RtlZeroMemory(&urb, sizeof(urb));
     urb.Hdr.Length = sizeof(urb);
     urb.Hdr.Function = URB_FUNCTION_BULK_OR_INTERRUPT_TRANSFER;
     urb.PipeHandle = ext->BulkOutPipe;
     urb.TransferFlags = USBD_TRANSFER_DIRECTION_OUT;
     urb.TransferBufferLength = len;
-    urb.TransferBuffer = (PVOID)buf;
+    urb.TransferBuffer = xferBuf;
 
     status = Stor2kSubmitUrb(ext, (PURB)&urb, USBSTO2K_BULK_TIMEOUT_MS);
     if (actual) *actual = urb.TransferBufferLength;
@@ -354,18 +376,28 @@ static int Bot2kBulkOut(void *ctx, const void *buf, uint32_t len, uint32_t *actu
 static int Bot2kBulkIn(void *ctx, void *buf, uint32_t len, uint32_t *actual) {
     PUSBSTO2K_FDO_EXT ext = (PUSBSTO2K_FDO_EXT)ctx;
     struct _URB_BULK_OR_INTERRUPT_TRANSFER urb;
+    PVOID xferBuf = buf;
+    BOOLEAN usedSmall = FALSE;
     NTSTATUS status;
 
     if (actual) *actual = 0;
+    if (len > 0 && len <= 4096u && ext->SmallBounceBuf && !Stor2kIsInBounce(ext, buf, len)) {
+        xferBuf = ext->SmallBounceBuf;
+        usedSmall = TRUE;
+    }
     RtlZeroMemory(&urb, sizeof(urb));
     urb.Hdr.Length = sizeof(urb);
     urb.Hdr.Function = URB_FUNCTION_BULK_OR_INTERRUPT_TRANSFER;
     urb.PipeHandle = ext->BulkInPipe;
     urb.TransferFlags = USBD_TRANSFER_DIRECTION_IN | USBD_SHORT_TRANSFER_OK;
     urb.TransferBufferLength = len;
-    urb.TransferBuffer = buf;
+    urb.TransferBuffer = xferBuf;
 
     status = Stor2kSubmitUrb(ext, (PURB)&urb, USBSTO2K_BULK_TIMEOUT_MS);
+    if (usedSmall && urb.TransferBufferLength > 0) {
+        uint32_t copyLen = (urb.TransferBufferLength < len) ? urb.TransferBufferLength : len;
+        RtlCopyMemory(buf, ext->SmallBounceBuf, copyLen);
+    }
     if (actual) *actual = urb.TransferBufferLength;
     return Stor2kMapUrbResult(status, urb.Hdr.Status, len, urb.TransferBufferLength);
 }
@@ -417,35 +449,93 @@ static const usb_bot_ops_t g_Bot2kOps = {
     Bot2kClearHalt
 };
 
-/* ---- Safe MDL Buffer Resolution ----------------------------------------- */
+/* ---- Safe MDL-Chain Copy Helpers ---------------------------------------- */
 
-static PVOID Stor2kResolveSrbBuffer(PIRP Irp, PSCSI_REQUEST_BLOCK Srb) {
-    if (!Srb || Srb->DataTransferLength == 0) {
+static PVOID Stor2kMapMdl(PMDL mdl) {
+    if (!mdl) {
         return NULL;
     }
-    if (Irp->MdlAddress) {
-        PMDL mdl = Irp->MdlAddress;
-        PVOID sysVa;
-        ULONG_PTR mdlBase;
-        if (mdl->MdlFlags & (MDL_MAPPED_TO_SYSTEM_VA | MDL_SOURCE_IS_NONPAGED_POOL)) {
-            sysVa = mdl->MappedSystemVa;
-        } else {
-            sysVa = MmMapLockedPagesSpecifyCache(mdl, KernelMode, MmCached,
-                                                 NULL, FALSE, HighPagePriority);
-        }
-        if (!sysVa) {
-            return NULL;
-        }
-        mdlBase = (ULONG_PTR)mdl->StartVa + mdl->ByteOffset;
-        if (Srb->DataBuffer && (ULONG_PTR)Srb->DataBuffer >= mdlBase) {
-            ULONG_PTR off = (ULONG_PTR)Srb->DataBuffer - mdlBase;
-            if (off < mdl->ByteCount) {
-                return (PVOID)((PUCHAR)sysVa + off);
-            }
-        }
-        return sysVa;
+    if (mdl->MdlFlags & (MDL_MAPPED_TO_SYSTEM_VA | MDL_SOURCE_IS_NONPAGED_POOL)) {
+        return mdl->MappedSystemVa;
     }
-    return Srb->DataBuffer;
+    return MmMapLockedPagesSpecifyCache(mdl, KernelMode, MmCached,
+                                        NULL, FALSE, HighPagePriority);
+}
+
+static BOOLEAN Stor2kCopySrbMdl(PIRP Irp, PSCSI_REQUEST_BLOCK Srb, ULONG byteOffset,
+                                PVOID flatBuf, ULONG length, BOOLEAN toSrb) {
+    PMDL first, m;
+    ULONG totalMdlBytes = 0;
+    ULONG_PTR srbOff = 0;
+    ULONG skip, rem;
+    PUCHAR flat = (PUCHAR)flatBuf;
+
+    if (length == 0) {
+        return TRUE;
+    }
+    if (!Srb || !flatBuf) {
+        return FALSE;
+    }
+    if (!Irp->MdlAddress) {
+        if (!Srb->DataBuffer) {
+            return FALSE;
+        }
+        if (toSrb) {
+            RtlCopyMemory((PUCHAR)Srb->DataBuffer + byteOffset, flat, length);
+        } else {
+            RtlCopyMemory(flat, (PUCHAR)Srb->DataBuffer + byteOffset, length);
+        }
+        return TRUE;
+    }
+
+    first = Irp->MdlAddress;
+    for (m = first; m; m = m->Next) {
+        totalMdlBytes += m->ByteCount;
+    }
+    {
+        ULONG_PTR mdlBase = (ULONG_PTR)first->StartVa + first->ByteOffset;
+        PVOID firstSysVa = Stor2kMapMdl(first);
+        if (Srb->DataBuffer &&
+            (ULONG_PTR)Srb->DataBuffer >= mdlBase &&
+            (ULONG_PTR)Srb->DataBuffer - mdlBase < totalMdlBytes) {
+            srbOff = (ULONG_PTR)Srb->DataBuffer - mdlBase;
+        } else if (Srb->DataBuffer && firstSysVa &&
+                   (ULONG_PTR)Srb->DataBuffer >= (ULONG_PTR)firstSysVa &&
+                   (ULONG_PTR)Srb->DataBuffer - (ULONG_PTR)firstSysVa < first->ByteCount) {
+            srbOff = (ULONG_PTR)Srb->DataBuffer - (ULONG_PTR)firstSysVa;
+        } else {
+            srbOff = 0;
+        }
+    }
+
+    if (srbOff > totalMdlBytes || byteOffset > totalMdlBytes - (ULONG)srbOff) {
+        return FALSE;
+    }
+    skip = (ULONG)srbOff + byteOffset;
+    rem = length;
+    for (m = first; m && rem > 0; m = m->Next) {
+        PVOID sysVa;
+        ULONG avail, chunk;
+        if (skip >= m->ByteCount) {
+            skip -= m->ByteCount;
+            continue;
+        }
+        sysVa = Stor2kMapMdl(m);
+        if (!sysVa) {
+            return FALSE;
+        }
+        avail = m->ByteCount - skip;
+        chunk = (rem < avail) ? rem : avail;
+        if (toSrb) {
+            RtlCopyMemory((PUCHAR)sysVa + skip, flat, chunk);
+        } else {
+            RtlCopyMemory(flat, (PUCHAR)sysVa + skip, chunk);
+        }
+        flat += chunk;
+        rem -= chunk;
+        skip = 0;
+    }
+    return (rem == 0) ? TRUE : FALSE;
 }
 
 /* ---- SRB Execution (Runs at PASSIVE_LEVEL in Dedicated Worker Thread) --- */
@@ -501,10 +591,79 @@ static NTSTATUS Stor2kMapBotResultToSrb(PSCSI_REQUEST_BLOCK Srb, int rc, const u
     return STATUS_IO_DEVICE_ERROR;
 }
 
+static NTSTATUS Stor2kExecBlockRw(PUSBSTO2K_FDO_EXT fdo, PUSBSTO2K_PDO_EXT pdo,
+                                  PIRP Irp, PSCSI_REQUEST_BLOCK srb,
+                                  BOOLEAN isWrite, ULONG lba, ULONG count, ULONG blkSz) {
+    ULONG maxBounceBlocks = USBSTO2K_MAX_XFER_BYTES / blkSz;
+    ULONG remBlocks = count;
+    ULONG curLba = lba;
+    ULONG bytePos = 0;
+    usb_bot_result_t totalRes;
+    int rc = USB_BOT_OK;
+
+    if (maxBounceBlocks == 0) {
+        maxBounceBlocks = 1;
+    }
+    RtlZeroMemory(&totalRes, sizeof(totalRes));
+
+    while (remBlocks > 0) {
+        ULONG chunkBlocks = (remBlocks > maxBounceBlocks) ? maxBounceBlocks : remBlocks;
+        ULONG chunkBytes = chunkBlocks * blkSz;
+        usb_bot_result_t chunkRes;
+
+        if (chunkBytes > USBSTO2K_MAX_XFER_BYTES) {
+            srb->SrbStatus = SRB_STATUS_INVALID_REQUEST;
+            srb->DataTransferLength = totalRes.transferred;
+            return STATUS_INVALID_PARAMETER;
+        }
+
+        RtlZeroMemory(&chunkRes, sizeof(chunkRes));
+        if (isWrite) {
+            if (!Stor2kCopySrbMdl(Irp, srb, bytePos, fdo->BounceBuf, chunkBytes, FALSE)) {
+                srb->SrbStatus = SRB_STATUS_ERROR;
+                srb->DataTransferLength = totalRes.transferred;
+                return STATUS_INSUFFICIENT_RESOURCES;
+            }
+            rc = usb_bot_write10(&fdo->Bot, pdo->Lun, curLba, chunkBlocks, blkSz,
+                                 fdo->BounceBuf, &chunkRes);
+        } else {
+            rc = usb_bot_read10(&fdo->Bot, pdo->Lun, curLba, chunkBlocks, blkSz,
+                                fdo->BounceBuf, &chunkRes);
+            if (chunkRes.transferred > 0) {
+                ULONG copyBytes = (chunkRes.transferred < chunkBytes)
+                                  ? chunkRes.transferred : chunkBytes;
+                if (!Stor2kCopySrbMdl(Irp, srb, bytePos, fdo->BounceBuf, copyBytes, TRUE)) {
+                    srb->SrbStatus = SRB_STATUS_ERROR;
+                    srb->DataTransferLength = totalRes.transferred;
+                    return STATUS_INSUFFICIENT_RESOURCES;
+                }
+            }
+        }
+
+        totalRes.transferred += chunkRes.transferred;
+        totalRes.csw_status = chunkRes.csw_status;
+        totalRes.residue = chunkRes.residue;
+        totalRes.sense_valid = chunkRes.sense_valid;
+        if (chunkRes.sense_valid) {
+            RtlCopyMemory(totalRes.sense, chunkRes.sense, sizeof(totalRes.sense));
+        }
+        if (rc != USB_BOT_OK || chunkRes.residue > 0) {
+            return Stor2kMapBotResultToSrb(srb, rc, &totalRes);
+        }
+
+        curLba += chunkBlocks;
+        remBlocks -= chunkBlocks;
+        bytePos += chunkBytes;
+    }
+
+    totalRes.status = USB_BOT_OK;
+    totalRes.residue = 0;
+    return Stor2kMapBotResultToSrb(srb, rc, &totalRes);
+}
+
 static NTSTATUS Stor2kExecuteScsi(PUSBSTO2K_FDO_EXT fdo, PUSBSTO2K_PDO_EXT pdo,
                                   PIRP Irp, PSCSI_REQUEST_BLOCK srb) {
     UCHAR op;
-    PVOID dataBuf = NULL;
     usb_bot_result_t res;
     usb_bot_cmd_t cmd;
     ULONG blkSz;
@@ -516,13 +675,10 @@ static NTSTATUS Stor2kExecuteScsi(PUSBSTO2K_FDO_EXT fdo, PUSBSTO2K_PDO_EXT pdo,
         return STATUS_DEVICE_DOES_NOT_EXIST;
     }
 
-    if (srb->DataTransferLength > 0) {
-        dataBuf = Stor2kResolveSrbBuffer(Irp, srb);
-        if (!dataBuf) {
-            srb->SrbStatus = SRB_STATUS_ERROR;
-            srb->DataTransferLength = 0;
-            return STATUS_INSUFFICIENT_RESOURCES;
-        }
+    if (srb->DataTransferLength > 0 && !fdo->BounceBuf) {
+        srb->SrbStatus = SRB_STATUS_ERROR;
+        srb->DataTransferLength = 0;
+        return STATUS_INSUFFICIENT_RESOURCES;
     }
 
     op = srb->Cdb[0];
@@ -534,11 +690,33 @@ static NTSTATUS Stor2kExecuteScsi(PUSBSTO2K_FDO_EXT fdo, PUSBSTO2K_PDO_EXT pdo,
             Stor2kSetCheckCondition(srb, SCSI_SENSE_ILLEGAL_REQUEST, 0x24u, 0x00u);
             return STATUS_UNSUCCESSFUL;
         }
-        if (dataBuf) {
-            ULONG n = (srb->DataTransferLength < sizeof(pdo->InquiryRaw))
-                      ? srb->DataTransferLength : sizeof(pdo->InquiryRaw);
-            RtlZeroMemory(dataBuf, srb->DataTransferLength);
-            RtlCopyMemory(dataBuf, pdo->InquiryRaw, n);
+        if (srb->DataTransferLength > 0) {
+            ULONG totalLen = srb->DataTransferLength;
+            ULONG headLen = (totalLen < USBSTO2K_MAX_XFER_BYTES)
+                            ? totalLen : USBSTO2K_MAX_XFER_BYTES;
+            ULONG n = (totalLen < sizeof(pdo->InquiryRaw))
+                      ? totalLen : sizeof(pdo->InquiryRaw);
+            RtlZeroMemory(fdo->BounceBuf, headLen);
+            RtlCopyMemory(fdo->BounceBuf, pdo->InquiryRaw, n);
+            if (!Stor2kCopySrbMdl(Irp, srb, 0, fdo->BounceBuf, headLen, TRUE)) {
+                srb->SrbStatus = SRB_STATUS_ERROR;
+                srb->DataTransferLength = 0;
+                return STATUS_INSUFFICIENT_RESOURCES;
+            }
+            if (totalLen > headLen) {
+                ULONG pos = headLen;
+                RtlZeroMemory(fdo->BounceBuf, USBSTO2K_MAX_XFER_BYTES);
+                while (pos < totalLen) {
+                    ULONG tail = totalLen - pos;
+                    if (tail > USBSTO2K_MAX_XFER_BYTES) tail = USBSTO2K_MAX_XFER_BYTES;
+                    if (!Stor2kCopySrbMdl(Irp, srb, pos, fdo->BounceBuf, tail, TRUE)) {
+                        srb->SrbStatus = SRB_STATUS_ERROR;
+                        srb->DataTransferLength = 0;
+                        return STATUS_INSUFFICIENT_RESOURCES;
+                    }
+                    pos += tail;
+                }
+            }
             srb->DataTransferLength = n;
         } else {
             srb->DataTransferLength = 0;
@@ -564,12 +742,7 @@ static NTSTATUS Stor2kExecuteScsi(PUSBSTO2K_FDO_EXT fdo, PUSBSTO2K_PDO_EXT pdo,
             srb->SrbStatus = SRB_STATUS_SUCCESS;
             return STATUS_SUCCESS;
         }
-        if (op == 0x08u) {
-            rc = usb_bot_read10(&fdo->Bot, pdo->Lun, lba, count, blkSz, dataBuf, &res);
-        } else {
-            rc = usb_bot_write10(&fdo->Bot, pdo->Lun, lba, count, blkSz, dataBuf, &res);
-        }
-        return Stor2kMapBotResultToSrb(srb, rc, &res);
+        return Stor2kExecBlockRw(fdo, pdo, Irp, srb, (op == 0x0Au) ? TRUE : FALSE, lba, count, blkSz);
     }
 
     /* 3. READ(10) / WRITE(10) */
@@ -596,12 +769,8 @@ static NTSTATUS Stor2kExecuteScsi(PUSBSTO2K_FDO_EXT fdo, PUSBSTO2K_PDO_EXT pdo,
             srb->SrbStatus = SRB_STATUS_SUCCESS;
             return STATUS_SUCCESS;
         }
-        if (op == SCSI_OP_READ_10) {
-            rc = usb_bot_read10(&fdo->Bot, pdo->Lun, lba, count, blkSz, dataBuf, &res);
-        } else {
-            rc = usb_bot_write10(&fdo->Bot, pdo->Lun, lba, count, blkSz, dataBuf, &res);
-        }
-        return Stor2kMapBotResultToSrb(srb, rc, &res);
+        return Stor2kExecBlockRw(fdo, pdo, Irp, srb,
+                                 (op == SCSI_OP_WRITE_10) ? TRUE : FALSE, lba, count, blkSz);
     }
 
     /* Build generic CDB command */
@@ -609,36 +778,65 @@ static NTSTATUS Stor2kExecuteScsi(PUSBSTO2K_FDO_EXT fdo, PUSBSTO2K_PDO_EXT pdo,
     cmd.lun = pdo->Lun;
     cmd.cdb_len = (srb->CdbLength > 16u) ? 16u : (srb->CdbLength ? srb->CdbLength : 6u);
     RtlCopyMemory(cmd.cdb, srb->Cdb, cmd.cdb_len);
-    cmd.data = dataBuf;
+    cmd.data = NULL;
     cmd.data_len = srb->DataTransferLength;
     if (srb->DataTransferLength == 0 ||
         (srb->SrbFlags & (SRB_FLAGS_DATA_IN | SRB_FLAGS_DATA_OUT)) == 0) {
         cmd.dir = USB_BOT_DIR_NONE;
         cmd.data_len = 0;
-        cmd.data = NULL;
     } else if (srb->SrbFlags & SRB_FLAGS_DATA_IN) {
         cmd.dir = USB_BOT_DIR_IN;
     } else {
         cmd.dir = USB_BOT_DIR_OUT;
     }
 
+    if (cmd.dir != USB_BOT_DIR_NONE) {
+        if (cmd.data_len > USBSTO2K_MAX_XFER_BYTES) {
+            srb->SrbStatus = SRB_STATUS_INVALID_REQUEST;
+            srb->DataTransferLength = 0;
+            return STATUS_INVALID_PARAMETER;
+        }
+        if (cmd.dir == USB_BOT_DIR_OUT) {
+            if (!Stor2kCopySrbMdl(Irp, srb, 0, fdo->BounceBuf, cmd.data_len, FALSE)) {
+                srb->SrbStatus = SRB_STATUS_ERROR;
+                srb->DataTransferLength = 0;
+                return STATUS_INSUFFICIENT_RESOURCES;
+            }
+        }
+        cmd.data = fdo->BounceBuf;
+    }
+
     /* 4. MODE SENSE(6) with synthetic 4-byte header fallback for flash sticks */
     if (op == SCSI_OP_MODE_SENSE_6) {
         UCHAR page = srb->Cdb[2] & 0x3Fu;
         rc = usb_bot_exec_scsi(&fdo->Bot, &cmd, &res, 0);
-        if (rc != USB_BOT_OK && (page == 0x3Fu || page == 0x00u) && dataBuf) {
+        if (rc != USB_BOT_OK && (page == 0x3Fu || page == 0x00u) && cmd.dir == USB_BOT_DIR_IN) {
             UCHAR hdr[4];
             ULONG n = (srb->DataTransferLength < sizeof(hdr)) ? srb->DataTransferLength : sizeof(hdr);
             hdr[0] = 0x03u;
             hdr[1] = 0x00u;
             hdr[2] = pdo->Info.write_protect ? 0x80u : 0x00u;
             hdr[3] = 0x00u;
-            RtlZeroMemory(dataBuf, srb->DataTransferLength);
-            RtlCopyMemory(dataBuf, hdr, n);
+            RtlZeroMemory(fdo->BounceBuf, srb->DataTransferLength);
+            RtlCopyMemory(fdo->BounceBuf, hdr, n);
+            if (!Stor2kCopySrbMdl(Irp, srb, 0, fdo->BounceBuf, srb->DataTransferLength, TRUE)) {
+                srb->SrbStatus = SRB_STATUS_ERROR;
+                srb->DataTransferLength = 0;
+                return STATUS_INSUFFICIENT_RESOURCES;
+            }
             srb->DataTransferLength = n;
             srb->ScsiStatus = SCSISTAT_GOOD;
             srb->SrbStatus = SRB_STATUS_SUCCESS;
             return STATUS_SUCCESS;
+        }
+        if (cmd.dir == USB_BOT_DIR_IN && res.transferred > 0) {
+            ULONG copyBytes = (res.transferred < srb->DataTransferLength)
+                              ? res.transferred : srb->DataTransferLength;
+            if (!Stor2kCopySrbMdl(Irp, srb, 0, fdo->BounceBuf, copyBytes, TRUE)) {
+                srb->SrbStatus = SRB_STATUS_ERROR;
+                srb->DataTransferLength = 0;
+                return STATUS_INSUFFICIENT_RESOURCES;
+            }
         }
         return Stor2kMapBotResultToSrb(srb, rc, &res);
     }
@@ -672,8 +870,8 @@ static NTSTATUS Stor2kExecuteScsi(PUSBSTO2K_FDO_EXT fdo, PUSBSTO2K_PDO_EXT pdo,
     /* 7. READ CAPACITY(10) - refresh cached block_size / last_lba */
     if (op == SCSI_OP_READ_CAPACITY_10) {
         rc = usb_bot_exec_scsi(&fdo->Bot, &cmd, &res, 2);
-        if (rc == USB_BOT_OK && dataBuf && res.transferred >= 8u) {
-            const UCHAR *b = (const UCHAR *)dataBuf;
+        if (rc == USB_BOT_OK && cmd.dir == USB_BOT_DIR_IN && res.transferred >= 8u) {
+            const UCHAR *b = (const UCHAR *)fdo->BounceBuf;
             ULONG lastLba = ((ULONG)b[0] << 24) | ((ULONG)b[1] << 16) |
                             ((ULONG)b[2] << 8) | (ULONG)b[3];
             ULONG bsz = ((ULONG)b[4] << 24) | ((ULONG)b[5] << 16) |
@@ -685,11 +883,29 @@ static NTSTATUS Stor2kExecuteScsi(PUSBSTO2K_FDO_EXT fdo, PUSBSTO2K_PDO_EXT pdo,
                 pdo->Info.media_ready = 1;
             }
         }
+        if (cmd.dir == USB_BOT_DIR_IN && res.transferred > 0) {
+            ULONG copyBytes = (res.transferred < srb->DataTransferLength)
+                              ? res.transferred : srb->DataTransferLength;
+            if (!Stor2kCopySrbMdl(Irp, srb, 0, fdo->BounceBuf, copyBytes, TRUE)) {
+                srb->SrbStatus = SRB_STATUS_ERROR;
+                srb->DataTransferLength = 0;
+                return STATUS_INSUFFICIENT_RESOURCES;
+            }
+        }
         return Stor2kMapBotResultToSrb(srb, rc, &res);
     }
 
     /* 8. All other SCSI commands */
     rc = usb_bot_exec_scsi(&fdo->Bot, &cmd, &res, 1);
+    if (cmd.dir == USB_BOT_DIR_IN && res.transferred > 0) {
+        ULONG copyBytes = (res.transferred < srb->DataTransferLength)
+                          ? res.transferred : srb->DataTransferLength;
+        if (!Stor2kCopySrbMdl(Irp, srb, 0, fdo->BounceBuf, copyBytes, TRUE)) {
+            srb->SrbStatus = SRB_STATUS_ERROR;
+            srb->DataTransferLength = 0;
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+    }
     return Stor2kMapBotResultToSrb(srb, rc, &res);
 }
 
@@ -1463,6 +1679,26 @@ static NTSTATUS Stor2kFdoStart(PUSBSTO2K_FDO_EXT fdo, PIRP Irp) {
     fdo->Stopping = FALSE;
     fdo->ThreadStop = FALSE;
 
+    if (!fdo->BounceBuf) {
+        fdo->BounceBuf = (PUCHAR)osal_dma_alloc(USBSTO2K_MAX_XFER_BYTES, 4096u, &fdo->BouncePhys);
+    }
+    if (!fdo->SmallBounceBuf) {
+        fdo->SmallBounceBuf = (PUCHAR)osal_dma_alloc(4096u, 4096u, &fdo->SmallBouncePhys);
+    }
+    if (!fdo->BounceBuf || !fdo->SmallBounceBuf) {
+        if (fdo->BounceBuf) {
+            osal_dma_free(fdo->BounceBuf, USBSTO2K_MAX_XFER_BYTES);
+            fdo->BounceBuf = NULL;
+            fdo->BouncePhys = 0;
+        }
+        if (fdo->SmallBounceBuf) {
+            osal_dma_free(fdo->SmallBounceBuf, 4096u);
+            fdo->SmallBounceBuf = NULL;
+            fdo->SmallBouncePhys = 0;
+        }
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
     status = Stor2kSelectConfig(fdo);
     if (!NT_SUCCESS(status)) {
         return status;
@@ -1584,6 +1820,16 @@ static NTSTATUS NTAPI Stor2kPnp(PDEVICE_OBJECT DevObj, PIRP Irp) {
             }
         }
         fdo->NumLunPdos = 0;
+        if (fdo->BounceBuf) {
+            osal_dma_free(fdo->BounceBuf, USBSTO2K_MAX_XFER_BYTES);
+            fdo->BounceBuf = NULL;
+            fdo->BouncePhys = 0;
+        }
+        if (fdo->SmallBounceBuf) {
+            osal_dma_free(fdo->SmallBounceBuf, 4096u);
+            fdo->SmallBounceBuf = NULL;
+            fdo->SmallBouncePhys = 0;
+        }
         Irp->IoStatus.Status = STATUS_SUCCESS;
         status = W98PassDownIrp(fdo->LowerDevice, Irp);
         IoDetachDevice(fdo->LowerDevice);

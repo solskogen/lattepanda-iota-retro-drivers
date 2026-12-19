@@ -109,10 +109,12 @@ WIN2K_KERNEL_WHITELIST = {
     },
     "videoprt.sys": {
         "VideoPortGetDeviceBase",
+        "VideoPortGetRegistryParameters",
         "VideoPortInitialize",
         "VideoPortInt10",
         "VideoPortMapMemory",
         "VideoPortReadRegisterBufferUchar",
+        "VideoPortSetRegistryParameters",
         "VideoPortStallExecution",
         "VideoPortUnmapMemory",
         "VideoPortWriteRegisterBufferUchar",

@@ -486,6 +486,25 @@ static BOOL copy_sys_to_drivers(const char *fileName) {
     }
 }
 
+static BOOL register_safeboot_storage(void) {
+    static const char * const kKeys[] = {
+        "SYSTEM\\CurrentControlSet\\Control\\SafeBoot\\Minimal\\usbsto2k.sys",
+        "SYSTEM\\CurrentControlSet\\Control\\SafeBoot\\Minimal\\emmc2k.sys",
+        "SYSTEM\\CurrentControlSet\\Control\\SafeBoot\\Network\\usbsto2k.sys",
+        "SYSTEM\\CurrentControlSet\\Control\\SafeBoot\\Network\\emmc2k.sys"
+    };
+    BOOL ok = TRUE;
+    unsigned int i;
+    for (i = 0; i < (sizeof(kKeys) / sizeof(kKeys[0])); i++) {
+        if (!reg_write_str(HKEY_LOCAL_MACHINE, kKeys[i], NULL, REG_SZ, "Driver")) {
+            ok = FALSE;
+        }
+    }
+    log_line(ok ? "  OK: SafeBoot\\Minimal + Network entries for usbsto2k.sys & emmc2k.sys"
+                : "  WARN: failed writing one or more SafeBoot entries for storage drivers");
+    return ok;
+}
+
 static BOOL prepare_boot_storage(void) {
     BOOL ok = TRUE;
     static const char kXhciSvc[]   = "SYSTEM\\CurrentControlSet\\Services\\xhci2k";
@@ -572,6 +591,10 @@ static BOOL prepare_boot_storage(void) {
         ok = FALSE;
     }
 
+    if (!register_safeboot_storage()) {
+        ok = FALSE;
+    }
+
     log_line(ok ? "--- Boot-start prep complete: safe to shut down and boot on LattePanda Iota ---"
                 : "--- WARNING: one or more boot-start prep steps failed ---");
     return ok;
@@ -620,6 +643,8 @@ static BOOL run_install(unsigned int groupMask, BOOL xhciTakeover, BOOL prepareB
 
     if (prepareBoot) {
         prepare_boot_storage();
+    } else if (g_bUsbBootMode) {
+        register_safeboot_storage();
     }
 
     /* Pass 1: Chipset & PCIe Root Port #7 (so secondary bus 01 RTL8168h enumerates) */

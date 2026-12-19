@@ -1115,7 +1115,7 @@ static uint32_t calc_td_size(uint32_t rem_bytes, uint16_t max_pkt, int is_last) 
 }
 
 /* Advance ring enqueue by 1, updating Link TRB if wrapping */
-static void ring_advance_enq(xhci_ep_t *ep) {
+static void ring_advance_enq(xhci_ep_t *ep, int chain) {
     ep->enq++;
     if (ep->enq >= XHCI_RING_USABLE) {
         xhci_trb_t *link = &ep->ring[XHCI_RING_USABLE];
@@ -1123,7 +1123,8 @@ static void ring_advance_enq(xhci_ep_t *ep) {
         link->param_hi = (uint32_t)(ep->ring_phys >> 32);
         link->status   = 0;
         osal_mb();
-        link->ctrl     = TRB_TYPE(TRB_TYPE_LINK) | TRB_TC | (ep->pcs ? TRB_CYCLE : 0u);
+        link->ctrl     = TRB_TYPE(TRB_TYPE_LINK) | TRB_TC |
+                         (chain ? TRB_CHAIN : 0u) | (ep->pcs ? TRB_CYCLE : 0u);
         ep->enq        = 0;
         ep->pcs       ^= 1u;
     }
@@ -1192,7 +1193,7 @@ int xhci_submit_control(xhci_ctrl_t *hc, uint8_t slot_id,
     ep->ring[first_idx].param_hi = setup_hi;
     ep->ring[first_idx].status   = 8u; /* Setup packet is always 8 bytes */
     ep->ring[first_idx].ctrl     = first_ctrl ^ TRB_CYCLE;
-    ring_advance_enq(ep);
+    ring_advance_enq(ep, 0);
 
     /* 2) Optional Data Stage TRB(s), split at 4KB page boundaries */
     if (len > 0) {
@@ -1226,7 +1227,7 @@ int xhci_submit_control(xhci_ctrl_t *hc, uint8_t slot_id,
             osal_mb();
             ep->ring[ep->enq].ctrl     = c;
 
-            ring_advance_enq(ep);
+            ring_advance_enq(ep, !is_last_data);
             p += chunk;
             k++;
         }
@@ -1242,7 +1243,7 @@ int xhci_submit_control(xhci_ctrl_t *hc, uint8_t slot_id,
         osal_mb();
         ep->ring[ep->enq].ctrl     = TRB_TYPE(TRB_TYPE_STATUS) | status_dir |
                                      TRB_IOC | (ep->pcs ? TRB_CYCLE : 0u);
-        ring_advance_enq(ep);
+        ring_advance_enq(ep, 0);
     }
 
     enqueue_td_list(ep, td);
@@ -1303,7 +1304,7 @@ int xhci_submit_transfer(xhci_ctrl_t *hc, uint8_t slot_id, uint8_t dci,
         ep->ring[first_idx].param_hi = 0;
         ep->ring[first_idx].status   = 0;
         ep->ring[first_idx].ctrl     = first_ctrl ^ TRB_CYCLE;
-        ring_advance_enq(ep);
+        ring_advance_enq(ep, 0);
     } else {
         const uint8_t *p = (const uint8_t *)data;
         uint32_t rem = len;
@@ -1337,7 +1338,7 @@ int xhci_submit_transfer(xhci_ctrl_t *hc, uint8_t slot_id, uint8_t dci,
             }
             if (is_last) td->last_idx = ep->enq;
 
-            ring_advance_enq(ep);
+            ring_advance_enq(ep, !is_last);
             p += chunk;
             k++;
         }

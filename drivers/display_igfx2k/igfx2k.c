@@ -9,10 +9,9 @@
  *     (never touches 00:02.0 BAR0, so ReBIOS never trips
  *     pci_virt_watch -> gpu_taken = true).
  *   - Under ReBIOS, locks to the native GOP mode (e.g. 1920x1080x32), waits
- *     60 ms for ReBIOS direct_update(), writes the "IGFXRDIR" ICA marker at
- *     physical 0000:04F0 for hda2k.sys, and programs the shared 3-strategy
- *     8-slot MT_WC MTRR solver across ALL active CPUs ending on CPU 0 (BSP)
- *     LAST so ReBIOS mtrr_changed() flips EPT to MT_WC (~50x-150x write speedup).
+ *     60 ms for ReBIOS direct_update(), and optionally programs the shared
+ *     3-strategy 8-slot MT_WC MTRR solver across ALL active CPUs ending on
+ *     CPU 0 (BSP) LAST when EnableMtrrWc=1 (OFF by default).
  *   - Outside ReBIOS (QEMU/standard VBE BIOS), enumerates all valid LFB modes.
  */
 
@@ -68,7 +67,6 @@ __declspec(dllimport) VOID NTAPI KeRevertToUserAffinityThread(VOID);
 #define IGFX2K_MAX_MODES         64u
 #define IGFX2K_VDM_VBE_INFO_LIN  0x00004000UL
 #define IGFX2K_VDM_VBE_MODE_LIN  0x00004200UL
-#define IGFX2K_ICA_PHYS          0x000004F0UL
 
 #pragma pack(push, 1)
 typedef struct _VBE_INFO_BLOCK {
@@ -133,13 +131,6 @@ typedef struct _VBE_MODE_INFO {
     ULONG  MaxPixelClock;
     UCHAR  Reserved2[189];
 } VBE_MODE_INFO;
-
-typedef struct _REBIOS_ICA_MARKER {
-    UCHAR  Magic[4];   /* "IGFX" */
-    UCHAR  State[4];   /* "RDIR" when direct GOP active */
-    USHORT Width;
-    USHORT Height;
-} REBIOS_ICA_MARKER;
 #pragma pack(pop)
 
 typedef struct _IGFX2K_MODE {
@@ -160,7 +151,7 @@ typedef struct _IGFX2K_EXT {
     BOOLEAN RebiosDetected;
     BOOLEAN RebiosDirectActive;
     BOOLEAN MtrrApplied;
-    PVOID   IcaVa;
+    BOOLEAN EnableMtrrWc;
     ULONG   VramBase;
     ULONG   VramSize;
     ULONG   MapVramSize;
@@ -223,19 +214,24 @@ static BOOLEAN igfx_vdm_write(ULONG lin, const VOID *src, ULONG len) {
     return TRUE;
 }
 
-static VOID igfx_write_ica_marker(IGFX2K_EXT *ext, BOOLEAN active, USHORT w, USHORT h) {
-    REBIOS_ICA_MARKER m;
-    if (!ext->IcaVa || !ext->RebiosDetected) {
-        return;
+static VOID igfx_record_diag(PVOID HwDeviceExtension, ULONG stage, ULONG status) {
+    VideoPortSetRegistryParameters(HwDeviceExtension, L"DiagStage", &stage, sizeof(stage));
+    VideoPortSetRegistryParameters(HwDeviceExtension, L"DiagStatus", &status, sizeof(status));
+}
+
+static VP_STATUS NTAPI igfx_reg_dword_cb(
+    PVOID HwDeviceExtension,
+    PVOID Context,
+    PWSTR ValueName,
+    PVOID ValueData,
+    ULONG ValueLength)
+{
+    UNREFERENCED_PARAMETER(HwDeviceExtension);
+    UNREFERENCED_PARAMETER(ValueName);
+    if (Context && ValueData && ValueLength >= sizeof(ULONG)) {
+        *(ULONG *)Context = *(const ULONG *)ValueData;
     }
-    VideoPortZeroMemory(&m, sizeof(m));
-    if (active) {
-        m.Magic[0] = 'I'; m.Magic[1] = 'G'; m.Magic[2] = 'F'; m.Magic[3] = 'X';
-        m.State[0] = 'R'; m.State[1] = 'D'; m.State[2] = 'I'; m.State[3] = 'R';
-        m.Width = w;
-        m.Height = h;
-    }
-    VideoPortWriteRegisterBufferUchar((PUCHAR)ext->IcaVa, (PUCHAR)&m, sizeof(m));
+    return NO_ERROR;
 }
 
 /* ---- ReBIOS SMP-safe Write-Combining MTRR setup ------------------------- */
@@ -420,7 +416,7 @@ static BOOLEAN igfx_detect_rebios(const VBE_INFO_BLOCK *info) {
         return TRUE;
     }
 
-    for (addr = 0xC0000UL; addr < 0xF0000UL; addr += sizeof(buf)) {
+    for (addr = 0xC0000UL; addr < 0xC8000UL; addr += sizeof(buf)) {
         if (!igfx_vdm_read(addr, buf, sizeof(buf))) {
             continue;
         }
@@ -447,6 +443,18 @@ static BOOLEAN igfx_probe_vbe_modes(PVOID HwDeviceExtension, IGFX2K_EXT *ext) {
     ext->ModeCount = 0u;
     ext->CurrentMode = 0u;
 
+    /* Probe VideoPortInt10 without touching VDM low memory first so we bail
+     * out cleanly if CSRSS VDM failed to initialize. */
+    VideoPortZeroMemory(&regs, sizeof(regs));
+    regs.Eax = 0x0F00UL;
+    {
+        VP_STATUS st = VideoPortInt10(HwDeviceExtension, &regs);
+        if (st != NO_ERROR) {
+            igfx_record_diag(HwDeviceExtension, 1UL, (ULONG)st);
+            return FALSE;
+        }
+    }
+
     VideoPortZeroMemory(&info, sizeof(info));
     info.Signature[0] = 'V';
     info.Signature[1] = 'B';
@@ -454,25 +462,33 @@ static BOOLEAN igfx_probe_vbe_modes(PVOID HwDeviceExtension, IGFX2K_EXT *ext) {
     info.Signature[3] = '2';
 
     if (!igfx_vdm_write(IGFX2K_VDM_VBE_INFO_LIN, &info, sizeof(info))) {
+        igfx_record_diag(HwDeviceExtension, 2UL, 0xFFFFFFFFUL);
         return FALSE;
     }
 
     VideoPortZeroMemory(&regs, sizeof(regs));
     regs.Eax = 0x4F00UL;
     regs.Edi = IGFX2K_VDM_VBE_INFO_LIN;
-    if (VideoPortInt10(HwDeviceExtension, &regs) != NO_ERROR ||
-        (regs.Eax & 0xFFFFUL) != 0x004FUL) {
-        return FALSE;
+    {
+        VP_STATUS st = VideoPortInt10(HwDeviceExtension, &regs);
+        if (st != NO_ERROR || (regs.Eax & 0xFFFFUL) != 0x004FUL) {
+            igfx_record_diag(HwDeviceExtension, 2UL,
+                             (st != NO_ERROR) ? (ULONG)st : (regs.Eax & 0xFFFFUL));
+            return FALSE;
+        }
     }
 
     if (!igfx_vdm_read(IGFX2K_VDM_VBE_INFO_LIN, &info, sizeof(info))) {
+        igfx_record_diag(HwDeviceExtension, 3UL, 0xFFFFFFFFUL);
         return FALSE;
     }
     if (info.Signature[0] != 'V' || info.Signature[1] != 'E' ||
         info.Signature[2] != 'S' || info.Signature[3] != 'A') {
+        igfx_record_diag(HwDeviceExtension, 3UL, 1UL);
         return FALSE;
     }
     if (info.Version < 0x0200u || info.VideoModePtr == 0UL) {
+        igfx_record_diag(HwDeviceExtension, 3UL, (ULONG)info.Version);
         return FALSE;
     }
 
@@ -482,6 +498,7 @@ static BOOLEAN igfx_probe_vbe_modes(PVOID HwDeviceExtension, IGFX2K_EXT *ext) {
     modes_off = (USHORT)(info.VideoModePtr & 0xFFFFu);
     modes_lin = ((ULONG)modes_seg << 4) + (ULONG)modes_off;
     if (modes_lin >= 0x100000UL) {
+        igfx_record_diag(HwDeviceExtension, 4UL, modes_lin);
         return FALSE;
     }
     mode_read_len = sizeof(mode_list);
@@ -489,10 +506,12 @@ static BOOLEAN igfx_probe_vbe_modes(PVOID HwDeviceExtension, IGFX2K_EXT *ext) {
         mode_read_len = (0x100000UL - modes_lin) & ~1UL;
     }
     if (mode_read_len < sizeof(USHORT)) {
+        igfx_record_diag(HwDeviceExtension, 4UL, mode_read_len);
         return FALSE;
     }
     VideoPortZeroMemory(mode_list, sizeof(mode_list));
     if (!igfx_vdm_read(modes_lin, mode_list, mode_read_len)) {
+        igfx_record_diag(HwDeviceExtension, 4UL, 0xFFFFFFFFUL);
         return FALSE;
     }
     mode_list_max = mode_read_len / sizeof(USHORT);
@@ -579,6 +598,7 @@ static BOOLEAN igfx_probe_vbe_modes(PVOID HwDeviceExtension, IGFX2K_EXT *ext) {
     }
 
     if (ext->ModeCount == 0u || fb_phy == 0xFFFFFFFFUL) {
+        igfx_record_diag(HwDeviceExtension, 5UL, ext->ModeCount);
         return FALSE;
     }
     ext->VramBase = fb_phy;
@@ -616,6 +636,7 @@ static BOOLEAN igfx_probe_vbe_modes(PVOID HwDeviceExtension, IGFX2K_EXT *ext) {
         }
     }
     ext->Probed = TRUE;
+    igfx_record_diag(HwDeviceExtension, 100UL, ext->ModeCount);
     return TRUE;
 }
 
@@ -673,7 +694,7 @@ static VP_STATUS NTAPI Igfx2kFindAdapter(
     PUCHAR Again)
 {
     IGFX2K_EXT *ext = (IGFX2K_EXT *)HwDeviceExtension;
-    PHYSICAL_ADDRESS icaPa;
+    ULONG enableMtrr = 0UL;
 
     UNREFERENCED_PARAMETER(HwContext);
     UNREFERENCED_PARAMETER(ArgumentString);
@@ -692,11 +713,9 @@ static VP_STATUS NTAPI Igfx2kFindAdapter(
     ConfigInfo->EmulatorAccessEntriesContext = 0;
     ConfigInfo->HardwareStateSize = 0;
 
-    icaPa.LowPart = IGFX2K_ICA_PHYS;
-    icaPa.HighPart = 0L;
-    ext->IcaVa = VideoPortGetDeviceBase(HwDeviceExtension, icaPa,
-                                        sizeof(REBIOS_ICA_MARKER),
-                                        VIDEO_MEMORY_SPACE_MEMORY);
+    VideoPortGetRegistryParameters(HwDeviceExtension, L"EnableMtrrWc", FALSE,
+                                   igfx_reg_dword_cb, &enableMtrr);
+    ext->EnableMtrrWc = (enableMtrr != 0UL) ? TRUE : FALSE;
 
     /* Do NOT call VideoPortInt10 here; CSRSS VDM is not initialized until
      * right before Igfx2kInitialize runs. */
@@ -713,7 +732,6 @@ static BOOLEAN NTAPI Igfx2kResetHw(PVOID HwDeviceExtension, ULONG Columns, ULONG
     UNREFERENCED_PARAMETER(Rows);
     if (ext && ext->RebiosDetected) {
         ext->RebiosDirectActive = FALSE;
-        igfx_write_ica_marker(ext, FALSE, 0, 0);
     }
     /* Return FALSE so VideoPort/HAL resets text mode via INT 10h safely */
     return FALSE;
@@ -848,11 +866,14 @@ static BOOLEAN NTAPI Igfx2kStartIO(PVOID HwDeviceExtension, PVIDEO_REQUEST_PACKE
         /* Skip redundant INT 10h 4F02h if ReBIOS direct-GOP is already locked */
         if (!(ext->RebiosDetected && ext->RebiosDirectActive && req == ext->CurrentMode)) {
             VIDEO_X86_BIOS_ARGUMENTS regs;
+            VP_STATUS st;
             VideoPortZeroMemory(&regs, sizeof(regs));
             regs.Eax = 0x4F02UL;
             regs.Ebx = (ULONG)m->ModeId | 0x4000UL;
-            if (VideoPortInt10(HwDeviceExtension, &regs) != NO_ERROR ||
-                (regs.Eax & 0xFFFFUL) != 0x004FUL) {
+            st = VideoPortInt10(HwDeviceExtension, &regs);
+            if (st != NO_ERROR || (regs.Eax & 0xFFFFUL) != 0x004FUL) {
+                igfx_record_diag(HwDeviceExtension, 201UL,
+                                 (st != NO_ERROR) ? (ULONG)st : (regs.Eax & 0xFFFFUL));
                 sb->Status = ERROR_INVALID_PARAMETER;
                 return TRUE;
             }
@@ -863,17 +884,17 @@ static BOOLEAN NTAPI Igfx2kStartIO(PVOID HwDeviceExtension, PVIDEO_REQUEST_PACKE
                     VideoPortStallExecution(1000u);
                 }
                 ext->RebiosDirectActive = TRUE;
-                igfx_write_ica_marker(ext, TRUE, m->Width, m->Height);
             }
         }
 
-        if (ext->RebiosDetected && !ext->MtrrApplied) {
+        if (ext->EnableMtrrWc && ext->RebiosDetected && !ext->MtrrApplied) {
             if (igfx_rebios_mtrr_set_wc(ext->VramBase, ext->VramSize, m->FrameBytes)) {
                 ext->MtrrApplied = TRUE;
             }
         }
 
         ext->CurrentMode = req;
+        igfx_record_diag(HwDeviceExtension, 200UL, (ULONG)m->ModeId);
         sb->Status = NO_ERROR;
         return TRUE;
     }
@@ -919,9 +940,11 @@ static BOOLEAN NTAPI Igfx2kStartIO(PVOID HwDeviceExtension, PVIDEO_REQUEST_PACKE
             }
         }
         if (st != NO_ERROR) {
+            igfx_record_diag(HwDeviceExtension, 301UL, (ULONG)st);
             sb->Status = st;
             return TRUE;
         }
+        igfx_record_diag(HwDeviceExtension, 300UL, len);
         vmi->VideoRamLength = len;
         vmi->FrameBufferBase = vmi->VideoRamBase;
         if (ext->CurrentMode < ext->ModeCount && ext->Modes[ext->CurrentMode].PhysBase >= ext->VramBase) {
@@ -978,7 +1001,6 @@ static BOOLEAN NTAPI Igfx2kStartIO(PVOID HwDeviceExtension, PVIDEO_REQUEST_PACKE
         VIDEO_X86_BIOS_ARGUMENTS regs;
         if (ext->RebiosDetected) {
             ext->RebiosDirectActive = FALSE;
-            igfx_write_ica_marker(ext, FALSE, 0, 0);
         }
         VideoPortZeroMemory(&regs, sizeof(regs));
         regs.Eax = 0x0003UL;
