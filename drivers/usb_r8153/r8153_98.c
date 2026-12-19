@@ -25,7 +25,7 @@
  *     at DISPATCH_LEVEL.
  */
 
-#ifndef _X86_
+#if !defined(_AMD64_) && !defined(_X86_)
 #define _X86_ 1
 #endif
 #define NDIS_MINIPORT_DRIVER 1
@@ -55,9 +55,15 @@ NDISAPI VOID NTAPI NdisMIndicateStatus(IN NDIS_HANDLE MiniportAdapterHandle, IN 
 NDISAPI VOID NTAPI NdisMIndicateStatusComplete(IN NDIS_HANDLE MiniportAdapterHandle);
 NDISAPI VOID NTAPI NdisMSendComplete(IN NDIS_HANDLE MiniportAdapterHandle, IN PNDIS_PACKET Packet, IN NDIS_STATUS Status);
 
+#ifdef _WIN64
+_Static_assert(__builtin_offsetof(NDIS_MINIPORT_BLOCK, EthDB) == 0x190, "EthDB offset (x64)");
+_Static_assert(__builtin_offsetof(NDIS_MINIPORT_BLOCK, EthRxIndicateHandler) == 0x280, "EthRxIndicateHandler offset (x64)");
+_Static_assert(__builtin_offsetof(NDIS_MINIPORT_BLOCK, EthRxCompleteHandler) == 0x298, "EthRxCompleteHandler offset (x64)");
+#else
 _Static_assert(__builtin_offsetof(NDIS_MINIPORT_BLOCK, EthDB) == 0xD8, "EthDB offset");
 _Static_assert(__builtin_offsetof(NDIS_MINIPORT_BLOCK, EthRxIndicateHandler) == 0x164, "EthRxIndicateHandler offset");
 _Static_assert(__builtin_offsetof(NDIS_MINIPORT_BLOCK, EthRxCompleteHandler) == 0x170, "EthRxCompleteHandler offset");
+#endif
 
 #define BIT(n)                  (1u << (n))
 
@@ -2029,7 +2035,11 @@ static NTSTATUS NTAPI R8153RxComplete(PDEVICE_OBJECT DevObj, PIRP Irp, PVOID Con
             KIRQL rxOldIrql = KeGetCurrentIrql();
             BOOLEAN raised = FALSE;
             if (rxOldIrql < DISPATCH_LEVEL) {
+#ifdef _WIN64
+                KeRaiseIrql(DISPATCH_LEVEL, &rxOldIrql);
+#else
                 rxOldIrql = KfRaiseIrql(DISPATCH_LEVEL);
+#endif
                 raised = TRUE;
             }
 #endif
@@ -2063,7 +2073,11 @@ static NTSTATUS NTAPI R8153RxComplete(PDEVICE_OBJECT DevObj, PIRP Irp, PVOID Con
             }
 #ifdef WIN2K
             if (raised) {
+#ifdef _WIN64
+                KeLowerIrql(rxOldIrql);
+#else
                 KfLowerIrql(rxOldIrql);
+#endif
             }
 #endif
         }
@@ -2353,6 +2367,15 @@ static NDIS_STATUS NTAPI R8153TransferData(
     return NDIS_STATUS_SUCCESS;
 }
 
+#ifdef WIN2K
+#ifndef OID_GEN_VENDOR_DRIVER_VERSION
+#define OID_GEN_VENDOR_DRIVER_VERSION 0x00010116UL
+#endif
+#ifndef OID_GEN_PHYSICAL_MEDIUM
+#define OID_GEN_PHYSICAL_MEDIUM       0x00010202UL
+#endif
+#endif
+
 static const NDIS_OID g_R8153Oids[] = {
     OID_GEN_SUPPORTED_LIST, OID_GEN_HARDWARE_STATUS, OID_GEN_MEDIA_SUPPORTED,
     OID_GEN_MEDIA_IN_USE, OID_GEN_MAXIMUM_LOOKAHEAD, OID_GEN_MAXIMUM_FRAME_SIZE,
@@ -2362,6 +2385,9 @@ static const NDIS_OID g_R8153Oids[] = {
     OID_GEN_DRIVER_VERSION, OID_GEN_MAXIMUM_TOTAL_SIZE, OID_GEN_MAC_OPTIONS,
     OID_GEN_MEDIA_CONNECT_STATUS, OID_GEN_MAXIMUM_SEND_PACKETS, OID_GEN_XMIT_OK, OID_GEN_RCV_OK,
     OID_GEN_XMIT_ERROR, OID_GEN_RCV_ERROR, OID_GEN_RCV_NO_BUFFER,
+#ifdef WIN2K
+    OID_GEN_VENDOR_DRIVER_VERSION, OID_GEN_PHYSICAL_MEDIUM,
+#endif
     OID_802_3_PERMANENT_ADDRESS, OID_802_3_CURRENT_ADDRESS,
     OID_802_3_MULTICAST_LIST, OID_802_3_MAXIMUM_LIST_SIZE,
     OID_802_3_RCV_ERROR_ALIGNMENT, OID_802_3_XMIT_ONE_COLLISION,
@@ -2375,7 +2401,11 @@ static NDIS_STATUS NTAPI R8153QueryInfo(
     ULONG v = 0;
     const VOID *src = &v;
     ULONG len = sizeof(ULONG);
+#ifdef WIN2K
+    static const CHAR desc[] = "Realtek RTL8153 USB 10/100/1000 LAN (Win2k/XP)";
+#else
     static const CHAR desc[] = "Realtek RTL8153 USB 10/100/1000 LAN (Win98)";
+#endif
     static const UCHAR vid[4] = { 0x00, 0xE0, 0x4C, 0x00 };
 
     if (Oid == OID_802_3_MULTICAST_LIST) {
@@ -2414,6 +2444,10 @@ static NDIS_STATUS NTAPI R8153QueryInfo(
     case OID_GEN_VENDOR_DESCRIPTION: src = desc; len = sizeof(desc); break;
     case OID_GEN_CURRENT_PACKET_FILTER: v = a->PacketFilter; break;
     case OID_GEN_DRIVER_VERSION: v = 0x0500; len = sizeof(USHORT); break;
+#ifdef WIN2K
+    case OID_GEN_VENDOR_DRIVER_VERSION: v = 0x00050001UL; break;
+    case OID_GEN_PHYSICAL_MEDIUM: v = 0UL; break; /* NdisPhysicalMediumUnspecified */
+#endif
     case OID_GEN_MAC_OPTIONS:
         v = NDIS_MAC_OPTION_COPY_LOOKAHEAD_DATA | NDIS_MAC_OPTION_TRANSFERS_NOT_PEND |
             NDIS_MAC_OPTION_NO_LOOPBACK;

@@ -1,5 +1,5 @@
 /*
- * lpiota2k.c - Self-Contained Windows 2000 SP4 Driver Pack Installer
+ * lpiota2k.c - Self-Contained Windows 2000 SP4 / Windows XP (32-bit) Driver Pack Installer
  *              for LattePanda Iota (Intel N150 / Alder Lake-N)
  *
  * Toolchain: i686-w64-mingw32-gcc -nostdlib (freestanding Win32 GUI/CLI app).
@@ -22,7 +22,23 @@
 #include <setupapi.h>
 #include <newdev.h>
 #include <stddef.h>
+#ifdef WINXP64
+#include "payloadxp64_data.h"
+#define INSTALLER_TITLE      "LattePanda Iota - Windows XP x64 (64-bit) Driver Installer"
+#define INSTALLER_SHORT_NAME "LattePanda Iota XP x64 Installer"
+#define INSTALLER_CLASS_NAME "LPIOTAXP64_INSTALLER"
+#define INSTALLER_STAGE_DIR  "LPIOTAXP64"
+#define INSTALLER_BANNER     "=== LattePanda Iota Windows XP x64 (64-bit) Driver Installer ==="
+#define INSTALLER_EXE_NAME   "lpiotaxp64.exe"
+#else
 #include "payload2k_data.h"
+#define INSTALLER_TITLE      "LattePanda Iota - Windows 2000 SP4 / XP (32-bit) Driver Installer"
+#define INSTALLER_SHORT_NAME "LattePanda Iota Win2k/XP Installer"
+#define INSTALLER_CLASS_NAME "LPIOTA2K_INSTALLER"
+#define INSTALLER_STAGE_DIR  "LPIOTA2K"
+#define INSTALLER_BANNER     "=== LattePanda Iota Windows 2000 SP4 / XP (32-bit) Driver Installer ==="
+#define INSTALLER_EXE_NAME   "lpiota2k.exe"
+#endif
 
 #ifndef INSTALLFLAG_FORCE
 #define INSTALLFLAG_FORCE 0x00000001u
@@ -77,6 +93,7 @@ static BOOL   g_bNoIgfx       = FALSE;
 static BOOL   g_bXhciTakeover = FALSE;
 static BOOL   g_bUsbBootMode  = FALSE;
 static BOOL   g_bPrepareBoot  = FALSE;
+static BOOL   g_bIsWinXP      = FALSE;
 static char   g_ExtractArg[MAX_PATH];
 
 static char   g_WinDir[MAX_PATH];
@@ -390,6 +407,12 @@ static BOOL install_pass(unsigned int passMask, BOOL *pNeedReboot) {
                     BOOL reboot = FALSE;
                     if ((he->group_bit & passMask) == 0u) continue;
                     if (!hwid_matches_inf(cur, he->hwid)) continue;
+                    if (g_bIsWinXP &&
+                        (s_cmp_ci(he->hwid, "ACPI\\PNP0C0C") == 0 ||
+                         s_cmp_ci(he->hwid, "ACPI\\PNP0C0E") == 0)) {
+                        matched = TRUE;
+                        break;
+                    }
                     if (hwidDone[h]) {
                         matched = TRUE;
                         break;
@@ -436,8 +459,8 @@ static void request_reboot_if_needed(BOOL needReboot) {
     if (!needReboot || g_bNoReboot) return;
     if (!g_bSilent) {
         if (MessageBoxA(g_hMainWnd,
-                        "Drivers installed. Restart Windows 2000 now to complete installation?",
-                        "LattePanda Iota Win2k Installer",
+                        "Drivers installed. Restart Windows now to complete installation?",
+                        INSTALLER_SHORT_NAME,
                         MB_YESNO | MB_ICONQUESTION) != IDYES) {
             return;
         }
@@ -499,8 +522,10 @@ static BOOL copy_sys_to_drivers(const char *fileName) {
 
 static BOOL register_safeboot_storage(void) {
     static const char * const kKeys[] = {
+        "SYSTEM\\CurrentControlSet\\Control\\SafeBoot\\Minimal\\xhci2k.sys",
         "SYSTEM\\CurrentControlSet\\Control\\SafeBoot\\Minimal\\usbsto2k.sys",
         "SYSTEM\\CurrentControlSet\\Control\\SafeBoot\\Minimal\\emmc2k.sys",
+        "SYSTEM\\CurrentControlSet\\Control\\SafeBoot\\Network\\xhci2k.sys",
         "SYSTEM\\CurrentControlSet\\Control\\SafeBoot\\Network\\usbsto2k.sys",
         "SYSTEM\\CurrentControlSet\\Control\\SafeBoot\\Network\\emmc2k.sys"
     };
@@ -511,7 +536,7 @@ static BOOL register_safeboot_storage(void) {
             ok = FALSE;
         }
     }
-    log_line(ok ? "  OK: SafeBoot\\Minimal + Network entries for usbsto2k.sys & emmc2k.sys"
+    log_line(ok ? "  OK: SafeBoot\\Minimal + Network entries for xhci2k.sys, usbsto2k.sys & emmc2k.sys"
                 : "  WARN: failed writing one or more SafeBoot entries for storage drivers");
     return ok;
 }
@@ -623,7 +648,12 @@ static BOOL run_install(unsigned int groupMask, BOOL xhciTakeover, BOOL prepareB
     }
 
     set_status("Staging files...");
-    log_line("=== LattePanda Iota Windows 2000 SP4 Driver Installer ===");
+    log_line(INSTALLER_BANNER);
+#ifdef WINXP64
+    log_line("Detected OS: Windows XP Professional x64 Edition (NT 5.2 AMD64)");
+#else
+    log_line(g_bIsWinXP ? "Detected OS: Windows XP (32-bit)" : "Detected OS: Windows 2000");
+#endif
     s_copy(g_LineBuf, sizeof(g_LineBuf), "Staging directory: ");
     s_cat(g_LineBuf, sizeof(g_LineBuf), g_StageDir);
     log_line(g_LineBuf);
@@ -750,7 +780,7 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
             BOOL take = (SendDlgItemMessageA(hWnd, ID_CHK_XHCI_TAKEOVER, BM_GETCHECK, 0, 0) == BST_CHECKED);
             BOOL prep = (SendDlgItemMessageA(hWnd, ID_CHK_PREPARE_BOOT, BM_GETCHECK, 0, 0) == BST_CHECKED);
             if (mask == 0 && !prep) {
-                MessageBoxA(hWnd, "Select at least one driver group.", "LattePanda Iota Win2k", MB_ICONWARNING);
+                MessageBoxA(hWnd, "Select at least one driver group.", INSTALLER_SHORT_NAME, MB_ICONWARNING);
                 return 0;
             }
             g_bBusy = TRUE;
@@ -815,10 +845,10 @@ static void parse_cmdline(const char *cmd) {
             s_copy(g_ExtractArg, sizeof(g_ExtractArg), tok + 9);
         } else if (s_cmp_ci(tok, "/?") == 0 || s_cmp_ci(tok, "/H") == 0) {
             MessageBoxA(NULL,
-                        "lpiota2k.exe - LattePanda Iota Windows 2000 SP4 Driver Installer\n\n"
+                        INSTALLER_EXE_NAME " - " INSTALLER_TITLE "\n\n"
                         "/S, /SILENT      Unattended install\n"
                         "/NOREBOOT        Skip reboot prompt\n"
-                        "/NOIGFX          Skip Display driver (igfx2k.sys)\n"
+                        "/NOIGFX          Skip Display driver (igfx2k.sys + igfx2kd.dll)\n"
                         "/XHCITAKEOVER    Enable xHCI USB 3.2 takeover (internal disk boot)\n"
                         "/PREPAREBOOT     Install Start=0 USB+eMMC boot drivers & CDDB (for VM->HW)\n"
                         "/EXTRACT:<dir>   Extract embedded drivers & INFs only",
@@ -835,13 +865,28 @@ void __stdcall WinMainCRTStartup(void) {
     char logPath[MAX_PATH];
 
     osv.dwOSVersionInfoSize = sizeof(osv);
-    if (!GetVersionExA(&osv) || osv.dwPlatformId != VER_PLATFORM_WIN32_NT || osv.dwMajorVersion < 5) {
+#ifdef WINXP64
+    if (!GetVersionExA(&osv) || osv.dwPlatformId != VER_PLATFORM_WIN32_NT ||
+        !(osv.dwMajorVersion > 5 || (osv.dwMajorVersion == 5 && osv.dwMinorVersion >= 2))) {
         MessageBoxA(NULL,
-                    "This installer is for Windows 2000 SP4 (NT 5.0+).\n"
-                    "On Windows 98 / 98SE, please run lpiota98.exe instead.",
-                    "LattePanda Iota Win2k Installer", MB_ICONERROR);
+                    "This installer is for Windows XP Professional x64 Edition (NT 5.2+ AMD64).\n"
+                    "On 32-bit Windows 2000/XP, run lpiota2k.exe. On Windows 98/98SE, run lpiota98.exe.",
+                    INSTALLER_SHORT_NAME, MB_ICONERROR);
         ExitProcess(1);
     }
+    g_bIsWinXP = TRUE;
+#else
+    if (!GetVersionExA(&osv) || osv.dwPlatformId != VER_PLATFORM_WIN32_NT || osv.dwMajorVersion < 5) {
+        MessageBoxA(NULL,
+                    "This installer is for Windows 2000 SP4 / Windows XP (32-bit, NT 5.0+).\n"
+                    "On Windows 98 / 98SE, please run lpiota98.exe instead.",
+                    INSTALLER_SHORT_NAME, MB_ICONERROR);
+        ExitProcess(1);
+    }
+    if (osv.dwMajorVersion > 5 || (osv.dwMajorVersion == 5 && osv.dwMinorVersion >= 1)) {
+        g_bIsWinXP = TRUE;
+    }
+#endif
 
     parse_cmdline(GetCommandLineA());
     if (detect_usb_boot_mode()) {
@@ -850,7 +895,7 @@ void __stdcall WinMainCRTStartup(void) {
     }
 
     GetWindowsDirectoryA(g_WinDir, sizeof(g_WinDir));
-    s_join_path(g_StageDir, sizeof(g_StageDir), g_WinDir, "LPIOTA2K");
+    s_join_path(g_StageDir, sizeof(g_StageDir), g_WinDir, INSTALLER_STAGE_DIR);
     ensure_dir(g_StageDir);
 
     if (g_ExtractArg[0]) {
@@ -875,11 +920,11 @@ void __stdcall WinMainCRTStartup(void) {
     wc.hInstance = GetModuleHandleA(NULL);
     wc.hCursor = LoadCursorA(NULL, IDC_ARROW);
     wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
-    wc.lpszClassName = "LPIOTA2K_INSTALLER";
+    wc.lpszClassName = INSTALLER_CLASS_NAME;
     RegisterClassA(&wc);
 
-    g_hMainWnd = CreateWindowA("LPIOTA2K_INSTALLER",
-                               "LattePanda Iota - Windows 2000 SP4 Driver Installer",
+    g_hMainWnd = CreateWindowA(INSTALLER_CLASS_NAME,
+                               INSTALLER_TITLE,
                                WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
                                CW_USEDEFAULT, CW_USEDEFAULT, 582, 460,
                                NULL, NULL, wc.hInstance, NULL);

@@ -23,7 +23,7 @@
  *   - Multi-rate PCM DataRangeIntersection (8..16-bit, 1..2ch, 8k..192kHz)
  */
 
-#ifndef _X86_
+#if !defined(_AMD64_) && !defined(_X86_)
 #define _X86_ 1
 #endif
 #define COBJMACROS 1

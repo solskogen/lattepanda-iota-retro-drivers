@@ -67,7 +67,11 @@ static inline void osal_w64(volatile void *b, uint32_t o, uint64_t v) {
 }
 
 /* Full memory barrier (orders descriptor writes vs. doorbells). */
+#if defined(_WIN64) || defined(__x86_64__)
+static inline void osal_mb(void) { __asm__ __volatile__("mfence" ::: "memory"); }
+#else
 static inline void osal_mb(void) { __asm__ __volatile__("lock; addl $0,0(%%esp)" ::: "memory"); }
+#endif
 
 /* ---- x86 Port I/O ------------------------------------------------------- */
 

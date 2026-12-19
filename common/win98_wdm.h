@@ -12,7 +12,7 @@
 #ifndef _WIN98_WDM_H_
 #define _WIN98_WDM_H_
 
-#ifndef _X86_
+#if !defined(_AMD64_) && !defined(_X86_)
 #define _X86_ 1
 #endif
 
@@ -167,7 +167,11 @@ static __inline VOID w98_out32(USHORT port, ULONG val) {
 }
 
 static __inline VOID w98_mb(VOID) {
+#ifdef _WIN64
+    __asm__ __volatile__("mfence" : : : "memory");
+#else
     __asm__ __volatile__("lock; addl $0, 0(%%esp)" : : : "memory");
+#endif
 }
 
 static __inline VOID w98_udelay(ULONG us) {

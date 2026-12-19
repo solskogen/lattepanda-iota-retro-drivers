@@ -30,6 +30,27 @@
 #ifndef DDI_DRIVER_VERSION_NT5
 #define DDI_DRIVER_VERSION_NT5 0x00030000UL
 #endif
+#ifndef DDI_DRIVER_VERSION_NT5_01
+#define DDI_DRIVER_VERSION_NT5_01 0x00030100UL
+#endif
+#ifndef GCAPS2_SYNCFLUSH
+#define GCAPS2_SYNCFLUSH 0x00000040UL
+#endif
+#ifndef GCAPS2_SYNCTIMER
+#define GCAPS2_SYNCTIMER 0x00000080UL
+#endif
+#ifndef HOOK_SYNCHRONIZE
+#define HOOK_SYNCHRONIZE 0x00001000UL
+#endif
+#ifndef DSS_TIMER_EVENT
+#define DSS_TIMER_EVENT 0x00000001UL
+#endif
+#ifndef DSS_FLUSH_EVENT
+#define DSS_FLUSH_EVENT 0x00000002UL
+#endif
+#ifndef XO_TRIVIAL
+#define XO_TRIVIAL 0x00000001UL
+#endif
 
 #ifndef VIDEO_MODE_GRAPHICS
 #define VIDEO_MODE_GRAPHICS       0x0002UL
@@ -49,7 +70,12 @@
 #define FL_ZERO_MEMORY 0x00000001UL
 #endif
 
-#define IGFX2KD_TAG 0x32474649UL /* 'IFG2' */
+#define IGFX2KD_TAG              0x32474649UL /* 'IFG2' */
+#define IOCTL_IGFX_RECORD_SHADOW 0x00232004UL /* CTL_CODE(FILE_DEVICE_VIDEO, 0x801, METHOD_BUFFERED, FILE_ANY_ACCESS) */
+#define IOCTL_IGFX_RECORD_SYNC   0x00232008UL /* CTL_CODE(FILE_DEVICE_VIDEO, 0x802, METHOD_BUFFERED, FILE_ANY_ACCESS) */
+#define IGFX_MAX_DIRTY           16u
+
+static ULONG g_EngineVersion = 0UL;
 
 #define IGFX2KD_HOOKS ( \
     HOOK_BITBLT | \
@@ -87,8 +113,14 @@ typedef struct _IGFX_PDEV {
 
     PBYTE    pjVideoRamBase;
     PBYTE    pjScreen;
+    PBYTE    pjShadow;
     ULONG    cjShadow;
     BOOLEAN  bShadowActive;
+
+    RECTL    arclDirty[IGFX_MAX_DIRTY];
+    ULONG    cDirty;
+    ULONG    flSyncSeen;
+    BOOLEAN  bBatchReady;
 } IGFX_PDEV;
 
 typedef struct _IGFX_ENUMRECTS {
@@ -124,16 +156,224 @@ static __inline VOID igfx_copy_wstr(WCHAR *dst, ULONG maxChars, const WCHAR *src
     dst[i] = 0;
 }
 
-static __inline VOID igfx_rep_movsd(VOID *dst, const VOID *src, ULONG dwords) {
+static __inline VOID igfx_sfence(VOID) {
+#ifdef _WIN64
+    __asm__ __volatile__("sfence" ::: "memory");
+#endif
+}
+
+static __inline VOID igfx_copy_wc_row(VOID *dst, const VOID *src, ULONG dwords) {
+#ifdef _WIN64
+    BYTE *d = (BYTE *)dst;
+    const BYTE *s = (const BYTE *)src;
     if (dwords == 0UL) {
+        return;
+    }
+    if ((((ULONG_PTR)d) & 3u) != 0u) {
+        SIZE_T count = (SIZE_T)dwords;
+        __asm__ __volatile__(
+            "cld\n\t"
+            "rep movsl"
+            : "+D"(d), "+S"(s), "+c"(count)
+            :
+            : "memory", "cc");
+        return;
+    }
+    /* Align destination to 16 bytes for movntdq */
+    while (dwords > 0UL && (((ULONG_PTR)d) & 15u) != 0u) {
+        *(ULONG *)d = *(const ULONG *)s;
+        d += 4;
+        s += 4;
+        dwords--;
+    }
+    {
+        SIZE_T blocks64 = (SIZE_T)(dwords >> 4);
+        if (blocks64 != 0u) {
+            __asm__ __volatile__(
+                "1:\n\t"
+                "movdqu (%1), %%xmm0\n\t"
+                "movdqu 16(%1), %%xmm1\n\t"
+                "movdqu 32(%1), %%xmm2\n\t"
+                "movdqu 48(%1), %%xmm3\n\t"
+                "movntdq %%xmm0, (%0)\n\t"
+                "movntdq %%xmm1, 16(%0)\n\t"
+                "movntdq %%xmm2, 32(%0)\n\t"
+                "movntdq %%xmm3, 48(%0)\n\t"
+                "add $64, %0\n\t"
+                "add $64, %1\n\t"
+                "dec %2\n\t"
+                "jnz 1b"
+                : "+r"(d), "+r"(s), "+r"(blocks64)
+                :
+                : "xmm0", "xmm1", "xmm2", "xmm3", "memory", "cc");
+            dwords &= 15UL;
+        }
+    }
+    {
+        SIZE_T blocks16 = (SIZE_T)(dwords >> 2);
+        if (blocks16 != 0u) {
+            __asm__ __volatile__(
+                "1:\n\t"
+                "movdqu (%1), %%xmm0\n\t"
+                "movntdq %%xmm0, (%0)\n\t"
+                "add $16, %0\n\t"
+                "add $16, %1\n\t"
+                "dec %2\n\t"
+                "jnz 1b"
+                : "+r"(d), "+r"(s), "+r"(blocks16)
+                :
+                : "xmm0", "memory", "cc");
+            dwords &= 3UL;
+        }
+    }
+    while (dwords > 0UL) {
+        *(ULONG *)d = *(const ULONG *)s;
+        d += 4;
+        s += 4;
+        dwords--;
+    }
+#else
+    SIZE_T count = (SIZE_T)dwords;
+    if (count == 0u) {
         return;
     }
     __asm__ __volatile__(
         "cld\n\t"
         "rep movsl"
-        : "+D"(dst), "+S"(src), "+c"(dwords)
+        : "+D"(dst), "+S"(src), "+c"(count)
         :
         : "memory", "cc");
+#endif
+}
+
+static __inline VOID igfx_ram_copy_dwords(VOID *dst, const VOID *src, ULONG dwords) {
+#ifdef _WIN64
+    BYTE *d = (BYTE *)dst;
+    const BYTE *s = (const BYTE *)src;
+    if (dwords == 0UL) {
+        return;
+    }
+    {
+        SIZE_T blocks64 = (SIZE_T)(dwords >> 4);
+        if (blocks64 != 0u) {
+            __asm__ __volatile__(
+                "1:\n\t"
+                "movdqu (%1), %%xmm0\n\t"
+                "movdqu 16(%1), %%xmm1\n\t"
+                "movdqu 32(%1), %%xmm2\n\t"
+                "movdqu 48(%1), %%xmm3\n\t"
+                "movdqu %%xmm0, (%0)\n\t"
+                "movdqu %%xmm1, 16(%0)\n\t"
+                "movdqu %%xmm2, 32(%0)\n\t"
+                "movdqu %%xmm3, 48(%0)\n\t"
+                "add $64, %0\n\t"
+                "add $64, %1\n\t"
+                "dec %2\n\t"
+                "jnz 1b"
+                : "+r"(d), "+r"(s), "+r"(blocks64)
+                :
+                : "xmm0", "xmm1", "xmm2", "xmm3", "memory", "cc");
+            dwords &= 15UL;
+        }
+    }
+    {
+        SIZE_T blocks16 = (SIZE_T)(dwords >> 2);
+        if (blocks16 != 0u) {
+            __asm__ __volatile__(
+                "1:\n\t"
+                "movdqu (%1), %%xmm0\n\t"
+                "movdqu %%xmm0, (%0)\n\t"
+                "add $16, %0\n\t"
+                "add $16, %1\n\t"
+                "dec %2\n\t"
+                "jnz 1b"
+                : "+r"(d), "+r"(s), "+r"(blocks16)
+                :
+                : "xmm0", "memory", "cc");
+            dwords &= 3UL;
+        }
+    }
+    while (dwords > 0UL) {
+        *(ULONG *)d = *(const ULONG *)s;
+        d += 4;
+        s += 4;
+        dwords--;
+    }
+#else
+    SIZE_T count = (SIZE_T)dwords;
+    if (count == 0u) {
+        return;
+    }
+    __asm__ __volatile__(
+        "cld\n\t"
+        "rep movsl"
+        : "+D"(dst), "+S"(src), "+c"(count)
+        :
+        : "memory", "cc");
+#endif
+}
+
+static __inline VOID igfx_ram_fill_dwords(VOID *dst, ULONG color, ULONG dwords) {
+#ifdef _WIN64
+    BYTE *d = (BYTE *)dst;
+    if (dwords == 0UL) {
+        return;
+    }
+    if (dwords >= 4UL) {
+        SIZE_T blocks64 = (SIZE_T)(dwords >> 4);
+        SIZE_T blocks16;
+        __asm__ __volatile__(
+            "movd %0, %%xmm0\n\t"
+            "pshufd $0, %%xmm0, %%xmm0"
+            :
+            : "r"(color)
+            : "xmm0");
+        if (blocks64 != 0u) {
+            __asm__ __volatile__(
+                "1:\n\t"
+                "movdqu %%xmm0, (%0)\n\t"
+                "movdqu %%xmm0, 16(%0)\n\t"
+                "movdqu %%xmm0, 32(%0)\n\t"
+                "movdqu %%xmm0, 48(%0)\n\t"
+                "add $64, %0\n\t"
+                "dec %1\n\t"
+                "jnz 1b"
+                : "+r"(d), "+r"(blocks64)
+                :
+                : "xmm0", "memory", "cc");
+            dwords &= 15UL;
+        }
+        blocks16 = (SIZE_T)(dwords >> 2);
+        if (blocks16 != 0u) {
+            __asm__ __volatile__(
+                "1:\n\t"
+                "movdqu %%xmm0, (%0)\n\t"
+                "add $16, %0\n\t"
+                "dec %1\n\t"
+                "jnz 1b"
+                : "+r"(d), "+r"(blocks16)
+                :
+                : "xmm0", "memory", "cc");
+            dwords &= 3UL;
+        }
+    }
+    while (dwords > 0UL) {
+        *(ULONG *)d = color;
+        d += 4;
+        dwords--;
+    }
+#else
+    SIZE_T count = (SIZE_T)dwords;
+    if (count == 0u) {
+        return;
+    }
+    __asm__ __volatile__(
+        "cld\n\t"
+        "rep stosl"
+        : "+D"(dst), "+c"(count)
+        : "a"(color)
+        : "memory", "cc");
+#endif
 }
 
 static ULONG igfx_count_bits(ULONG mask) {
@@ -155,13 +395,22 @@ static ULONG igfx_primary_order(ULONG r, ULONG g, ULONG b) {
 }
 
 /* Integer-only conservative ceil(fabsf(bits)) for IEEE-754 float32 width.
- * Avoids emitting any x87 floating-point instructions in kernel mode. */
+ * Avoids emitting any x87/SSE floating-point instructions in kernel mode. */
 static LONG igfx_float_width_ceil(FLOATL fl) {
-    ULONG bits = (ULONG)fl;
-    ULONG exp_raw = (bits >> 23) & 0xFFUL;
-    ULONG mant = bits & 0x007FFFFFUL;
+    union {
+        FLOATL f;
+        ULONG  u;
+    } conv;
+    ULONG bits;
+    ULONG exp_raw;
+    ULONG mant;
     LONG exp_unbiased;
     ULONG val;
+
+    conv.f = fl;
+    bits = conv.u;
+    exp_raw = (bits >> 23) & 0xFFUL;
+    mant = bits & 0x007FFFFFUL;
 
     if (exp_raw == 0UL) {
         return 1;
@@ -248,7 +497,7 @@ static VOID igfx_rect_union(RECTL *acc, BOOLEAN *have, const RECTL *r) {
     }
 }
 
-static VOID igfx_flush_single_rect(IGFX_PDEV *ppdev, SURFOBJ *pso, const RECTL *prcl) {
+static VOID igfx_flush_single_rect_nofence(IGFX_PDEV *ppdev, SURFOBJ *pso, const RECTL *prcl) {
     RECTL r;
     ULONG srcStride, dstStride, minStride;
     ULONG xByteOff, xByteEnd, dwords;
@@ -277,22 +526,70 @@ static VOID igfx_flush_single_rect(IGFX_PDEV *ppdev, SURFOBJ *pso, const RECTL *
     dwords = (xByteEnd - xByteOff) >> 2;
     rows = r.bottom - r.top;
 
-    src = (const BYTE *)pso->pvScan0 + (ULONG)r.top * srcStride + xByteOff;
-    dst = ppdev->pjScreen + (ULONG)r.top * dstStride + xByteOff;
+    src = (const BYTE *)pso->pvScan0 + (SIZE_T)(ULONG)r.top * (SIZE_T)srcStride + xByteOff;
+    dst = ppdev->pjScreen + (SIZE_T)(ULONG)r.top * (SIZE_T)dstStride + xByteOff;
 
     if (xByteOff == 0UL && xByteEnd == dstStride && srcStride == dstStride) {
-        igfx_rep_movsd(dst, src, dwords * (ULONG)rows);
+        igfx_copy_wc_row(dst, src, dwords * (ULONG)rows);
     } else {
         for (y = 0; y < rows; y++) {
-            igfx_rep_movsd(dst, src, dwords);
+            igfx_copy_wc_row(dst, src, dwords);
             src += srcStride;
             dst += dstStride;
         }
     }
 }
 
+static VOID igfx_queue_dirty_rect(IGFX_PDEV *ppdev, const RECTL *r) {
+    ULONG i;
+    if (!ppdev || !r || r->left >= r->right || r->top >= r->bottom) {
+        return;
+    }
+    for (i = 0; i < ppdev->cDirty; i++) {
+        RECTL *d = &ppdev->arclDirty[i];
+        if (r->left <= d->right + 16 && r->right + 16 >= d->left &&
+            r->top <= d->bottom + 16 && r->bottom + 16 >= d->top) {
+            if (r->left < d->left) d->left = r->left;
+            if (r->top < d->top) d->top = r->top;
+            if (r->right > d->right) d->right = r->right;
+            if (r->bottom > d->bottom) d->bottom = r->bottom;
+            return;
+        }
+    }
+    if (ppdev->cDirty < IGFX_MAX_DIRTY) {
+        ppdev->arclDirty[ppdev->cDirty++] = *r;
+        return;
+    }
+    {
+        RECTL u = *r;
+        for (i = 0; i < ppdev->cDirty; i++) {
+            const RECTL *d = &ppdev->arclDirty[i];
+            if (d->left < u.left) u.left = d->left;
+            if (d->top < u.top) u.top = d->top;
+            if (d->right > u.right) u.right = d->right;
+            if (d->bottom > u.bottom) u.bottom = d->bottom;
+        }
+        ppdev->arclDirty[0] = u;
+        ppdev->cDirty = 1u;
+    }
+}
+
+static VOID igfx_flush_pending(IGFX_PDEV *ppdev, SURFOBJ *pso) {
+    ULONG i;
+    if (!ppdev || !ppdev->bShadowActive || ppdev->cDirty == 0u ||
+        !pso || !pso->pvScan0 || pso->lDelta <= 0) {
+        return;
+    }
+    for (i = 0; i < ppdev->cDirty; i++) {
+        igfx_flush_single_rect_nofence(ppdev, pso, &ppdev->arclDirty[i]);
+    }
+    igfx_sfence();
+    ppdev->cDirty = 0u;
+}
+
 static VOID igfx_flush_rect(IGFX_PDEV *ppdev, SURFOBJ *pso, CLIPOBJ *pco, const RECTL *prcl) {
     RECTL base, inter;
+    BOOLEAN flushed = FALSE;
 
     if (!ppdev || !ppdev->bShadowActive || !pso || !pso->pvScan0 || pso->lDelta <= 0) {
         return;
@@ -309,7 +606,12 @@ static VOID igfx_flush_rect(IGFX_PDEV *ppdev, SURFOBJ *pso, CLIPOBJ *pco, const 
     }
 
     if (!pco || pco->iDComplexity == DC_TRIVIAL) {
-        igfx_flush_single_rect(ppdev, pso, &base);
+        if (ppdev->bBatchReady) {
+            igfx_queue_dirty_rect(ppdev, &base);
+        } else {
+            igfx_flush_single_rect_nofence(ppdev, pso, &base);
+            igfx_sfence();
+        }
         return;
     }
 
@@ -318,7 +620,12 @@ static VOID igfx_flush_rect(IGFX_PDEV *ppdev, SURFOBJ *pso, CLIPOBJ *pco, const 
     }
 
     if (pco->iDComplexity == DC_RECT) {
-        igfx_flush_single_rect(ppdev, pso, &inter);
+        if (ppdev->bBatchReady) {
+            igfx_queue_dirty_rect(ppdev, &inter);
+        } else {
+            igfx_flush_single_rect_nofence(ppdev, pso, &inter);
+            igfx_sfence();
+        }
         return;
     }
 
@@ -333,21 +640,31 @@ static VOID igfx_flush_rect(IGFX_PDEV *ppdev, SURFOBJ *pso, CLIPOBJ *pco, const 
             if (er.c > 16UL) er.c = 16UL;
             for (i = 0; i < er.c; i++) {
                 if (igfx_intersect_rect(&inter, &er.arcl[i], &sub)) {
-                    igfx_flush_single_rect(ppdev, pso, &sub);
+                    if (ppdev->bBatchReady) {
+                        igfx_queue_dirty_rect(ppdev, &sub);
+                    } else {
+                        igfx_flush_single_rect_nofence(ppdev, pso, &sub);
+                        flushed = TRUE;
+                    }
                 }
             }
         } while (more);
+    }
+    if (flushed) {
+        igfx_sfence();
     }
 }
 
 static VOID igfx_flush_full(IGFX_PDEV *ppdev, SURFOBJ *pso) {
     RECTL full;
     if (!ppdev || !ppdev->bShadowActive || !pso) return;
+    ppdev->cDirty = 0u;
     full.left = 0;
     full.top = 0;
     full.right = (LONG)ppdev->cxScreen;
     full.bottom = (LONG)ppdev->cyScreen;
-    igfx_flush_single_rect(ppdev, pso, &full);
+    igfx_flush_single_rect_nofence(ppdev, pso, &full);
+    igfx_sfence();
 }
 
 static __inline IGFX_PDEV *igfx_target_pdev(SURFOBJ *pso) {
@@ -698,6 +1015,9 @@ static DHPDEV APIENTRY Igfx2kdEnablePDEV(
     igfx_zero(&dev, sizeof(dev));
     dev.flGraphicsCaps = GCAPS_OPAQUERECT |
                          ((ppdev->ulBitCount == 8u) ? GCAPS_PALMANAGED : 0UL);
+    if (g_EngineVersion >= DDI_DRIVER_VERSION_NT5_01) {
+        dev.flGraphicsCaps2 = GCAPS2_SYNCFLUSH | GCAPS2_SYNCTIMER;
+    }
     dev.lfDefaultFont.lfHeight = 16;
     dev.lfDefaultFont.lfWidth = 7;
     dev.lfDefaultFont.lfWeight = 700;
@@ -807,46 +1127,111 @@ static HSURF APIENTRY Igfx2kdEnableSurface(DHPDEV dhpdev) {
     sizl.cx = (LONG)ppdev->cxScreen;
     sizl.cy = (LONG)ppdev->cyScreen;
 
-    /* Primary path: GDI-managed WB RAM shadow bitmap (pvBits == NULL uses
+    /* Strategy 1: GDI-managed WB RAM shadow bitmap (pvBits == NULL uses
      * win32k.sys large-bitmap allocator, preserving Session Paged Pool). */
-    ppdev->hsurfEng = (HSURF)EngCreateBitmap(sizl,
-                                             ppdev->lDeltaScreen,
-                                             ppdev->iBitmapFormat,
-                                             BMF_TOPDOWN,
-                                             NULL);
-    if (ppdev->hsurfEng) {
-        if (EngAssociateSurface(ppdev->hsurfEng, ppdev->hdevEng, IGFX2KD_HOOKS)) {
-            SURFOBJ *pso = EngLockSurface(ppdev->hsurfEng);
-            if (pso && pso->pvScan0 && pso->lDelta > 0) {
-                ppdev->bShadowActive = TRUE;
-                igfx_flush_full(ppdev, pso);
-                EngUnlockSurface(pso);
+    {
+        ULONG shadowDiag = 0UL;
+        FLONG flHooks = IGFX2KD_HOOKS |
+                        ((g_EngineVersion >= DDI_DRIVER_VERSION_NT5_01) ? HOOK_SYNCHRONIZE : 0UL);
+
+        ppdev->cDirty = 0u;
+        ppdev->flSyncSeen = 0UL;
+        ppdev->bBatchReady = FALSE;
+
+        ppdev->hsurfEng = (HSURF)EngCreateBitmap(sizl,
+                                                 ppdev->lDeltaScreen,
+                                                 ppdev->iBitmapFormat,
+                                                 BMF_TOPDOWN,
+                                                 NULL);
+        if (ppdev->hsurfEng) {
+            if (EngAssociateSurface(ppdev->hsurfEng, ppdev->hdevEng, flHooks)) {
+                SURFOBJ *pso = EngLockSurface(ppdev->hsurfEng);
+                if (pso && pso->pvScan0 && pso->lDelta > 0) {
+                    shadowDiag = 1UL;
+                    ppdev->bShadowActive = TRUE;
+                    igfx_flush_full(ppdev, pso);
+                    EngUnlockSurface(pso);
+                    EngDeviceIoControl(ppdev->hDriver,
+                                       IOCTL_IGFX_RECORD_SHADOW,
+                                       &shadowDiag, sizeof(shadowDiag),
+                                       NULL, 0,
+                                       &returned);
+                    return ppdev->hsurfEng;
+                }
+                shadowDiag = 0x30000UL;
+                if (pso) {
+                    EngUnlockSurface(pso);
+                }
+            } else {
+                shadowDiag = 0x20000UL;
+            }
+            EngDeleteSurface(ppdev->hsurfEng);
+            ppdev->hsurfEng = NULL;
+        } else {
+            shadowDiag = 0x10000UL;
+        }
+
+        /* Strategy 2: EngAllocMem-backed WB RAM shadow bitmap */
+        ppdev->pjShadow = (PBYTE)EngAllocMem(FL_ZERO_MEMORY, ppdev->cjShadow, IGFX2KD_TAG);
+        if (ppdev->pjShadow) {
+            ppdev->hsurfEng = (HSURF)EngCreateBitmap(sizl,
+                                                     ppdev->lDeltaScreen,
+                                                     ppdev->iBitmapFormat,
+                                                     BMF_TOPDOWN,
+                                                     ppdev->pjShadow);
+            if (ppdev->hsurfEng) {
+                if (EngAssociateSurface(ppdev->hsurfEng, ppdev->hdevEng, flHooks)) {
+                    SURFOBJ *pso = EngLockSurface(ppdev->hsurfEng);
+                    if (pso && pso->pvScan0 && pso->lDelta > 0) {
+                        shadowDiag |= 2UL;
+                        ppdev->bShadowActive = TRUE;
+                        igfx_flush_full(ppdev, pso);
+                        EngUnlockSurface(pso);
+                        EngDeviceIoControl(ppdev->hDriver,
+                                           IOCTL_IGFX_RECORD_SHADOW,
+                                           &shadowDiag, sizeof(shadowDiag),
+                                           NULL, 0,
+                                           &returned);
+                        return ppdev->hsurfEng;
+                    }
+                    if (pso) {
+                        EngUnlockSurface(pso);
+                    }
+                }
+                EngDeleteSurface(ppdev->hsurfEng);
+                ppdev->hsurfEng = NULL;
+            }
+            EngFreeMem(ppdev->pjShadow);
+            ppdev->pjShadow = NULL;
+        }
+
+        /* Strategy 3: Graceful fallback to direct unhooked LFB */
+        ppdev->bShadowActive = FALSE;
+        ppdev->hsurfEng = (HSURF)EngCreateBitmap(sizl,
+                                                 ppdev->lDeltaScreen,
+                                                 ppdev->iBitmapFormat,
+                                                 BMF_TOPDOWN,
+                                                 ppdev->pjScreen);
+        if (ppdev->hsurfEng) {
+            if (EngAssociateSurface(ppdev->hsurfEng, ppdev->hdevEng, 0UL)) {
+                shadowDiag |= 3UL;
+                EngDeviceIoControl(ppdev->hDriver,
+                                   IOCTL_IGFX_RECORD_SHADOW,
+                                   &shadowDiag, sizeof(shadowDiag),
+                                   NULL, 0,
+                                   &returned);
                 return ppdev->hsurfEng;
             }
-            if (pso) {
-                EngUnlockSurface(pso);
-            }
+            EngDeleteSurface(ppdev->hsurfEng);
+            ppdev->hsurfEng = NULL;
         }
-        EngDeleteSurface(ppdev->hsurfEng);
-        ppdev->hsurfEng = NULL;
-    }
-
-    /* Graceful fallback if GDI shadow allocation failed: direct unhooked LFB */
-    ppdev->bShadowActive = FALSE;
-    ppdev->hsurfEng = (HSURF)EngCreateBitmap(sizl,
-                                             ppdev->lDeltaScreen,
-                                             ppdev->iBitmapFormat,
-                                             BMF_TOPDOWN,
-                                             ppdev->pjScreen);
-    if (ppdev->hsurfEng) {
-        if (EngAssociateSurface(ppdev->hsurfEng, ppdev->hdevEng, 0UL)) {
-            return ppdev->hsurfEng;
-        }
-        EngDeleteSurface(ppdev->hsurfEng);
-        ppdev->hsurfEng = NULL;
     }
 
 fail_unmap:
+    if (ppdev->pjShadow) {
+        EngFreeMem(ppdev->pjShadow);
+        ppdev->pjShadow = NULL;
+    }
     vm.RequestedVirtualAddress = ppdev->pjVideoRamBase;
     EngDeviceIoControl(ppdev->hDriver,
                        IOCTL_VIDEO_UNMAP_VIDEO_MEMORY,
@@ -867,10 +1252,16 @@ static VOID APIENTRY Igfx2kdDisableSurface(DHPDEV dhpdev) {
         return;
     }
     ppdev->bShadowActive = FALSE;
+    ppdev->cDirty = 0u;
+    ppdev->bBatchReady = FALSE;
 
     if (ppdev->hsurfEng) {
         EngDeleteSurface(ppdev->hsurfEng);
         ppdev->hsurfEng = NULL;
+    }
+    if (ppdev->pjShadow) {
+        EngFreeMem(ppdev->pjShadow);
+        ppdev->pjShadow = NULL;
     }
     if (ppdev->pjVideoRamBase) {
         vm.RequestedVirtualAddress = ppdev->pjVideoRamBase;
@@ -970,6 +1361,181 @@ static BOOL APIENTRY Igfx2kdSetPalette(
     return ok;
 }
 
+/* ---- Sync-batching & 32bpp In-Shadow Fast Blitters ---------------------- */
+
+static VOID APIENTRY Igfx2kdSynchronizeSurface(SURFOBJ *pso, RECTL *prcl, FLONG fl) {
+    IGFX_PDEV *ppdev = igfx_target_pdev(pso);
+    ULONG seenBit;
+    DWORD returned = 0;
+
+    (void)prcl;
+    if (!ppdev) {
+        return;
+    }
+    seenBit = fl & (DSS_TIMER_EVENT | DSS_FLUSH_EVENT);
+    if ((seenBit & ~ppdev->flSyncSeen) != 0UL) {
+        ppdev->flSyncSeen |= seenBit;
+        EngDeviceIoControl(ppdev->hDriver,
+                           IOCTL_IGFX_RECORD_SYNC,
+                           &ppdev->flSyncSeen, sizeof(ULONG),
+                           NULL, 0,
+                           &returned);
+    }
+    if ((ppdev->flSyncSeen & DSS_TIMER_EVENT) != 0UL) {
+        ppdev->bBatchReady = TRUE;
+    }
+    igfx_flush_pending(ppdev, pso);
+}
+
+static VOID APIENTRY Igfx2kdSynchronize(DHPDEV dhpdev, RECTL *prcl) {
+    IGFX_PDEV *ppdev = (IGFX_PDEV *)dhpdev;
+    (void)prcl;
+    if (ppdev && ppdev->bShadowActive && ppdev->cDirty > 0u && ppdev->hsurfEng) {
+        SURFOBJ *pso = EngLockSurface(ppdev->hsurfEng);
+        if (pso) {
+            igfx_flush_pending(ppdev, pso);
+            EngUnlockSurface(pso);
+        }
+    }
+}
+
+static BOOLEAN igfx_fast_solid_fill32(
+    IGFX_PDEV *ppdev,
+    SURFOBJ *pso,
+    CLIPOBJ *pco,
+    const RECTL *prclTrg,
+    ULONG color)
+{
+    RECTL r;
+    LONG y, rows;
+    ULONG dwords, stride;
+    BYTE *dst;
+
+    if (!ppdev || !pso || !pso->pvScan0 || pso->lDelta <= 0 || !prclTrg ||
+        ppdev->ulBitCount != 32u || pso->iBitmapFormat != BMF_32BPP) {
+        return FALSE;
+    }
+    if (pco && pco->iDComplexity > DC_RECT) {
+        return FALSE;
+    }
+    if (prclTrg->left >= prclTrg->right || prclTrg->top >= prclTrg->bottom) {
+        return FALSE;
+    }
+    r = *prclTrg;
+    if (r.left < 0) r.left = 0;
+    if (r.top < 0) r.top = 0;
+    if (r.right > (LONG)ppdev->cxScreen) r.right = (LONG)ppdev->cxScreen;
+    if (r.bottom > (LONG)ppdev->cyScreen) r.bottom = (LONG)ppdev->cyScreen;
+    if (pco && pco->iDComplexity == DC_RECT) {
+        RECTL inter;
+        if (!igfx_intersect_rect(&r, &pco->rclBounds, &inter)) {
+            return TRUE;
+        }
+        r = inter;
+    }
+    if (r.left >= r.right || r.top >= r.bottom) {
+        return TRUE;
+    }
+    dwords = (ULONG)(r.right - r.left);
+    rows = r.bottom - r.top;
+    stride = (ULONG)pso->lDelta;
+    dst = (BYTE *)pso->pvScan0 + (SIZE_T)(ULONG)r.top * (SIZE_T)stride +
+          (SIZE_T)(ULONG)r.left * 4u;
+    for (y = 0; y < rows; y++) {
+        igfx_ram_fill_dwords(dst, color, dwords);
+        dst += stride;
+    }
+    igfx_flush_rect(ppdev, pso, NULL, &r);
+    return TRUE;
+}
+
+static BOOLEAN igfx_fast_copy32(
+    IGFX_PDEV *ppdev,
+    SURFOBJ *psoDest,
+    SURFOBJ *psoSrc,
+    CLIPOBJ *pco,
+    XLATEOBJ *pxlo,
+    const RECTL *prclDest,
+    const POINTL *pptlSrc)
+{
+    RECTL r;
+    LONG srcX, srcY, w, h, y;
+    ULONG dstStride, srcStride;
+    BYTE *dst;
+    const BYTE *src;
+
+    if (!ppdev || !psoDest || !psoSrc || !psoDest->pvScan0 || !psoSrc->pvScan0 ||
+        !prclDest || !pptlSrc || ppdev->ulBitCount != 32u ||
+        psoDest->iBitmapFormat != BMF_32BPP || psoSrc->iBitmapFormat != BMF_32BPP ||
+        psoDest->lDelta <= 0 || psoSrc->lDelta <= 0) {
+        return FALSE;
+    }
+    if (pxlo && !(pxlo->flXlate & XO_TRIVIAL)) {
+        return FALSE;
+    }
+    if (pco && pco->iDComplexity > DC_RECT) {
+        return FALSE;
+    }
+    if (prclDest->left >= prclDest->right || prclDest->top >= prclDest->bottom) {
+        return FALSE;
+    }
+    r = *prclDest;
+    if (r.left < 0) r.left = 0;
+    if (r.top < 0) r.top = 0;
+    if (r.right > (LONG)ppdev->cxScreen) r.right = (LONG)ppdev->cxScreen;
+    if (r.bottom > (LONG)ppdev->cyScreen) r.bottom = (LONG)ppdev->cyScreen;
+    if (pco && pco->iDComplexity == DC_RECT) {
+        RECTL inter;
+        if (!igfx_intersect_rect(&r, &pco->rclBounds, &inter)) {
+            return TRUE;
+        }
+        r = inter;
+    }
+    if (r.left >= r.right || r.top >= r.bottom) {
+        return TRUE;
+    }
+    srcX = pptlSrc->x + (r.left - prclDest->left);
+    srcY = pptlSrc->y + (r.top - prclDest->top);
+    w = r.right - r.left;
+    h = r.bottom - r.top;
+    if (srcX < 0 || srcY < 0 ||
+        (ULONG)srcX > (ULONG)psoSrc->sizlBitmap.cx ||
+        (ULONG)w > (ULONG)(psoSrc->sizlBitmap.cx - srcX) ||
+        (ULONG)srcY > (ULONG)psoSrc->sizlBitmap.cy ||
+        (ULONG)h > (ULONG)(psoSrc->sizlBitmap.cy - srcY)) {
+        return FALSE;
+    }
+    dstStride = (ULONG)psoDest->lDelta;
+    srcStride = (ULONG)psoSrc->lDelta;
+    if (psoSrc->pvScan0 == psoDest->pvScan0 && r.top == srcY &&
+        r.left > srcX && r.left < srcX + w) {
+        return FALSE;
+    }
+    if (psoSrc->pvScan0 == psoDest->pvScan0 && r.top > srcY && r.top < srcY + h) {
+        dst = (BYTE *)psoDest->pvScan0 + (SIZE_T)(ULONG)(r.bottom - 1) * (SIZE_T)dstStride +
+              (SIZE_T)(ULONG)r.left * 4u;
+        src = (const BYTE *)psoSrc->pvScan0 + (SIZE_T)(ULONG)(srcY + h - 1) * (SIZE_T)srcStride +
+              (SIZE_T)(ULONG)srcX * 4u;
+        for (y = h - 1; y >= 0; y--) {
+            igfx_ram_copy_dwords(dst, src, (ULONG)w);
+            dst -= dstStride;
+            src -= srcStride;
+        }
+    } else {
+        dst = (BYTE *)psoDest->pvScan0 + (SIZE_T)(ULONG)r.top * (SIZE_T)dstStride +
+              (SIZE_T)(ULONG)r.left * 4u;
+        src = (const BYTE *)psoSrc->pvScan0 + (SIZE_T)(ULONG)srcY * (SIZE_T)srcStride +
+              (SIZE_T)(ULONG)srcX * 4u;
+        for (y = 0; y < h; y++) {
+            igfx_ram_copy_dwords(dst, src, (ULONG)w);
+            dst += dstStride;
+            src += srcStride;
+        }
+    }
+    igfx_flush_rect(ppdev, psoDest, NULL, &r);
+    return TRUE;
+}
+
 /* ---- 14 GDI Drawing Hooks (all render to WB RAM shadow, flush WC) ------- */
 
 static BOOL APIENTRY Igfx2kdBitBlt(
@@ -986,12 +1552,32 @@ static BOOL APIENTRY Igfx2kdBitBlt(
     ROP4 rop4)
 {
     IGFX_PDEV *ppdevTrg = igfx_target_pdev(psoTrg);
-    BOOL ok = EngBitBlt(psoTrg, psoSrc, psoMask, pco, pxlo, prclTrg,
-                        pptlSrc, pptlMask, pbo, pptlBrush, rop4);
-    if (ok && ppdevTrg) {
-        igfx_flush_rect(ppdevTrg, psoTrg, pco, prclTrg);
+    if (ppdevTrg && !psoMask) {
+        if (rop4 == 0xCCCCUL && psoSrc &&
+            igfx_fast_copy32(ppdevTrg, psoTrg, psoSrc, pco, pxlo, prclTrg, pptlSrc)) {
+            return TRUE;
+        }
+        if (rop4 == 0xF0F0UL && pbo && pbo->iSolidColor != 0xFFFFFFFFUL &&
+            igfx_fast_solid_fill32(ppdevTrg, psoTrg, pco, prclTrg, pbo->iSolidColor)) {
+            return TRUE;
+        }
+        if (rop4 == 0x0000UL &&
+            igfx_fast_solid_fill32(ppdevTrg, psoTrg, pco, prclTrg, 0x00000000UL)) {
+            return TRUE;
+        }
+        if (rop4 == 0xFFFFUL &&
+            igfx_fast_solid_fill32(ppdevTrg, psoTrg, pco, prclTrg, 0xFFFFFFFFUL)) {
+            return TRUE;
+        }
     }
-    return ok;
+    {
+        BOOL ok = EngBitBlt(psoTrg, psoSrc, psoMask, pco, pxlo, prclTrg,
+                            pptlSrc, pptlMask, pbo, pptlBrush, rop4);
+        if (ok && ppdevTrg) {
+            igfx_flush_rect(ppdevTrg, psoTrg, pco, prclTrg);
+        }
+        return ok;
+    }
 }
 
 static BOOL APIENTRY Igfx2kdCopyBits(
@@ -1003,11 +1589,16 @@ static BOOL APIENTRY Igfx2kdCopyBits(
     POINTL *pptlSrc)
 {
     IGFX_PDEV *ppdevTrg = igfx_target_pdev(psoDest);
-    BOOL ok = EngCopyBits(psoDest, psoSrc, pco, pxlo, prclDest, pptlSrc);
-    if (ok && ppdevTrg) {
-        igfx_flush_rect(ppdevTrg, psoDest, pco, prclDest);
+    if (ppdevTrg && igfx_fast_copy32(ppdevTrg, psoDest, psoSrc, pco, pxlo, prclDest, pptlSrc)) {
+        return TRUE;
     }
-    return ok;
+    {
+        BOOL ok = EngCopyBits(psoDest, psoSrc, pco, pxlo, prclDest, pptlSrc);
+        if (ok && ppdevTrg) {
+            igfx_flush_rect(ppdevTrg, psoDest, pco, prclDest);
+        }
+        return ok;
+    }
 }
 
 static BOOL APIENTRY Igfx2kdTextOut(
@@ -1378,15 +1969,18 @@ static DRVFN g_DrvFn[] = {
     { INDEX_DrvAlphaBlend,         (PFN)(ULONG_PTR)Igfx2kdAlphaBlend         },
     { INDEX_DrvTransparentBlt,     (PFN)(ULONG_PTR)Igfx2kdTransparentBlt     },
     { INDEX_DrvGradientFill,       (PFN)(ULONG_PTR)Igfx2kdGradientFill       },
+    { INDEX_DrvSynchronize,        (PFN)(ULONG_PTR)Igfx2kdSynchronize        },
+    { INDEX_DrvSynchronizeSurface, (PFN)(ULONG_PTR)Igfx2kdSynchronizeSurface },
 };
 
 BOOL APIENTRY DrvEnableDriver(ULONG iEngineVersion, ULONG cj, DRVENABLEDATA *pded) {
-    (void)iEngineVersion;
+    g_EngineVersion = iEngineVersion;
     if (!pded) {
         return FALSE;
     }
     if (cj >= (ULONG)FIELD_OFFSET(DRVENABLEDATA, iDriverVersion) + sizeof(ULONG)) {
-        pded->iDriverVersion = DDI_DRIVER_VERSION_NT5;
+        pded->iDriverVersion = (iEngineVersion >= DDI_DRIVER_VERSION_NT5_01)
+                               ? DDI_DRIVER_VERSION_NT5_01 : DDI_DRIVER_VERSION_NT5;
     }
     if (cj >= (ULONG)FIELD_OFFSET(DRVENABLEDATA, c) + sizeof(ULONG)) {
         pded->c = (ULONG)(sizeof(g_DrvFn) / sizeof(g_DrvFn[0]));

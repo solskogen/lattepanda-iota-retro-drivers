@@ -35,6 +35,7 @@ WIN2K_KERNEL_WHITELIST = {
         "ExFreePool",
         "MmMapIoSpace",
         "MmUnmapIoSpace",
+        "MmGetPhysicalMemoryRanges",
         "MmAllocateContiguousMemory",
         "MmFreeContiguousMemory",
         "MmGetPhysicalAddress",
@@ -394,11 +395,16 @@ def verify_infs_win2k(dist_dir: str) -> list[str]:
                 if not os.path.isfile(os.path.join(dist_dir, fname)):
                     errs.append(f"{name}: referenced file missing in {dist_dir}: {fname}")
 
-        # Verify HWIDs and corresponding .Services sections
+        # Verify HWIDs and corresponding .Services sections (including decorated NTx86.5.1 sections)
         mfr_secs = []
         for line in sections.get("manufacturer", []):
             if "=" in line:
-                mfr_secs.append(line.split("=", 1)[1].split(",", 1)[0].strip().lower())
+                parts = [p.strip().lower() for p in line.split("=", 1)[1].split(",") if p.strip()]
+                if parts:
+                    base = parts[0]
+                    mfr_secs.append(base)
+                    for deco in parts[1:]:
+                        mfr_secs.append(f"{base}.{deco}")
         for ms in mfr_secs:
             for line in sections.get(ms, []):
                 if "=" not in line:

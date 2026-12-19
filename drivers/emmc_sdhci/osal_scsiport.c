@@ -8,7 +8,7 @@
  * and scatter/gather physical addresses via ScsiPortGetPhysicalAddress, so the
  * generic allocation / virt-to-phys OSAL hooks are intentionally unimplemented.
  */
-#ifndef _X86_
+#if !defined(_AMD64_) && !defined(_X86_)
 #define _X86_ 1
 #endif
 

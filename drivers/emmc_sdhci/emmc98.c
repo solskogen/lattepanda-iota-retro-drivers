@@ -12,7 +12,7 @@
  *     ScsiPortGetPhysicalAddress with interrupt-driven completion in HwInterrupt
  *   - Automatic PIO fallback for unaligned buffers or if DMA resources fail
  */
-#ifndef _X86_
+#if !defined(_AMD64_) && !defined(_X86_)
 #define _X86_ 1
 #endif
 

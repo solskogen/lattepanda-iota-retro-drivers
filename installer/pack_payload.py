@@ -167,12 +167,12 @@ def main() -> int:
     if len(args) >= 2 and args[0] == "--os":
         target_os = args[1].lower()
         args = args[2:]
-    if len(args) != 3 or target_os not in ("win98", "win2k"):
-        print("Usage: pack_payload.py [--os win98|win2k] <dist_dir> <out_h> <out_c>", file=sys.stderr)
+    if len(args) != 3 or target_os not in ("win98", "win2k", "winxp64"):
+        print("Usage: pack_payload.py [--os win98|win2k|winxp64] <dist_dir> <out_h> <out_c>", file=sys.stderr)
         return 1
 
     dist_dir, out_h, out_c = args[0], args[1], args[2]
-    manifest = PAYLOAD_MANIFEST_WIN2K if target_os == "win2k" else PAYLOAD_MANIFEST
+    manifest = PAYLOAD_MANIFEST_WIN2K if target_os in ("win2k", "winxp64") else PAYLOAD_MANIFEST
     hdr_name = os.path.basename(out_h)
     guard = re.sub(r"[^A-Za-z0-9]", "_", hdr_name).upper()
     os.makedirs(os.path.dirname(os.path.abspath(out_h)), exist_ok=True)

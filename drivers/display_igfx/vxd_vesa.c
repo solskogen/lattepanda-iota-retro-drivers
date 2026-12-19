@@ -1593,9 +1593,10 @@ static BOOL rebios_mtrr_set_wc(DWORD fb_base, DWORD fb_size, DWORD fb_min_size)
 	{
 		if(i < best.count)
 		{
-			DWORD mask_lo = rebios_mtrr_size_to_mask_lo(best.size[i]);
-			cpu_wrmsr(REBIOS_MSR_MTRR_BASE0 + i * 2UL, best.base[i] | best.type[i], 0UL);
-			cpu_wrmsr(REBIOS_MSR_MTRR_BASE0 + i * 2UL + 1UL, mask_lo, mask_hi);
+			DWORD mask_lo = rebios_mtrr_entry_mask_lo(&best, i);
+			DWORD mask_hi_i = rebios_mtrr_entry_mask_hi(&best, i, mask_hi);
+			cpu_wrmsr(REBIOS_MSR_MTRR_BASE0 + i * 2UL, best.base[i] | best.type[i], best.base_hi[i]);
+			cpu_wrmsr(REBIOS_MSR_MTRR_BASE0 + i * 2UL + 1UL, mask_lo, mask_hi_i);
 		}
 		else
 		{

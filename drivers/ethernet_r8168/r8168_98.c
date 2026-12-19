@@ -15,7 +15,7 @@
  * imports) for native compatibility with Windows 98 Gold & Windows 98SE DevLoader=*ndis.
  */
 
-#ifndef _X86_
+#if !defined(_AMD64_) && !defined(_X86_)
 #define _X86_ 1
 #endif
 #define NDIS_MINIPORT_DRIVER 1
@@ -53,9 +53,15 @@ NDISAPI VOID NTAPI NdisMIndicateStatusComplete(IN NDIS_HANDLE MiniportAdapterHan
 NDISAPI VOID NTAPI NdisMSendComplete(IN NDIS_HANDLE MiniportAdapterHandle, IN PNDIS_PACKET Packet, IN NDIS_STATUS Status);
 NDISAPI VOID NTAPI NdisMSendResourcesAvailable(IN NDIS_HANDLE MiniportAdapterHandle);
 
+#ifdef _WIN64
+_Static_assert(__builtin_offsetof(NDIS_MINIPORT_BLOCK, EthDB) == 0x190, "EthDB offset (x64)");
+_Static_assert(__builtin_offsetof(NDIS_MINIPORT_BLOCK, EthRxIndicateHandler) == 0x280, "EthRxIndicateHandler offset (x64)");
+_Static_assert(__builtin_offsetof(NDIS_MINIPORT_BLOCK, EthRxCompleteHandler) == 0x298, "EthRxCompleteHandler offset (x64)");
+#else
 _Static_assert(__builtin_offsetof(NDIS_MINIPORT_BLOCK, EthDB) == 0xD8, "EthDB offset");
 _Static_assert(__builtin_offsetof(NDIS_MINIPORT_BLOCK, EthRxIndicateHandler) == 0x164, "EthRxIndicateHandler offset");
 _Static_assert(__builtin_offsetof(NDIS_MINIPORT_BLOCK, EthRxCompleteHandler) == 0x170, "EthRxCompleteHandler offset");
+#endif
 
 #define BIT(n)                  (1u << (n))
 #define ARRAY_SIZE(x)           (sizeof(x) / sizeof((x)[0]))
@@ -1567,6 +1573,15 @@ static NDIS_STATUS NTAPI R8168TransferData(
     return NDIS_STATUS_SUCCESS;
 }
 
+#ifdef WIN2K
+#ifndef OID_GEN_VENDOR_DRIVER_VERSION
+#define OID_GEN_VENDOR_DRIVER_VERSION 0x00010116UL
+#endif
+#ifndef OID_GEN_PHYSICAL_MEDIUM
+#define OID_GEN_PHYSICAL_MEDIUM       0x00010202UL
+#endif
+#endif
+
 static const NDIS_OID g_SupportedOids[] = {
     OID_GEN_SUPPORTED_LIST, OID_GEN_HARDWARE_STATUS, OID_GEN_MEDIA_SUPPORTED,
     OID_GEN_MEDIA_IN_USE, OID_GEN_MAXIMUM_LOOKAHEAD, OID_GEN_MAXIMUM_FRAME_SIZE,
@@ -1576,6 +1591,9 @@ static const NDIS_OID g_SupportedOids[] = {
     OID_GEN_DRIVER_VERSION, OID_GEN_MAXIMUM_TOTAL_SIZE, OID_GEN_MAC_OPTIONS,
     OID_GEN_MEDIA_CONNECT_STATUS, OID_GEN_XMIT_OK, OID_GEN_RCV_OK,
     OID_GEN_XMIT_ERROR, OID_GEN_RCV_ERROR, OID_GEN_RCV_NO_BUFFER,
+#ifdef WIN2K
+    OID_GEN_VENDOR_DRIVER_VERSION, OID_GEN_PHYSICAL_MEDIUM,
+#endif
     OID_802_3_PERMANENT_ADDRESS, OID_802_3_CURRENT_ADDRESS,
     OID_802_3_MULTICAST_LIST, OID_802_3_MAXIMUM_LIST_SIZE,
     OID_802_3_RCV_ERROR_ALIGNMENT, OID_802_3_XMIT_ONE_COLLISION,
@@ -1589,7 +1607,11 @@ static NDIS_STATUS NTAPI R8168QueryInformation(
     ULONG v = 0;
     const VOID *src = &v;
     ULONG len = sizeof(ULONG);
+#ifdef WIN2K
+    static const CHAR vendorDesc[] = "Realtek RTL8111/8168h PCIe Gigabit Ethernet (Win2k/XP)";
+#else
     static const CHAR vendorDesc[] = "Realtek RTL8111/8168h PCIe Gigabit Ethernet (Win98)";
+#endif
     static const UCHAR vendorId[4] = { 0x00, 0xE0, 0x4C, 0x00 };
 
     switch (Oid) {
@@ -1609,7 +1631,13 @@ static NDIS_STATUS NTAPI R8168QueryInformation(
     case OID_GEN_VENDOR_ID: src = vendorId; len = sizeof(vendorId); break;
     case OID_GEN_VENDOR_DESCRIPTION: src = vendorDesc; len = sizeof(vendorDesc); break;
     case OID_GEN_CURRENT_PACKET_FILTER: v = a->PacketFilter; break;
+#ifdef WIN2K
+    case OID_GEN_DRIVER_VERSION: v = 0x0500; len = sizeof(USHORT); break;
+    case OID_GEN_VENDOR_DRIVER_VERSION: v = 0x00050001UL; break;
+    case OID_GEN_PHYSICAL_MEDIUM: v = 0UL; break; /* NdisPhysicalMediumUnspecified */
+#else
     case OID_GEN_DRIVER_VERSION: v = 0x0400; len = sizeof(USHORT); break;
+#endif
     case OID_GEN_MAC_OPTIONS:
         v = NDIS_MAC_OPTION_TRANSFERS_NOT_PEND |
             NDIS_MAC_OPTION_COPY_LOOKAHEAD_DATA |
