@@ -1,23 +1,25 @@
 ; igfx2k.inf - Windows 2000 SP4 Video Miniport Driver for Intel Alder Lake-N Graphics
 ; Device: PCI\VEN_8086&DEV_46D4 (LattePanda Iota, Intel N150)
-; Pairs igfx2k.sys (videoprt.sys) with Windows 2000's in-box framebuf.dll.
+; Pairs igfx2k.sys (videoprt.sys) with shadow-buffered igfx2kd.dll display driver.
 
 [Version]
 Signature="$WINDOWS NT$"
 Class=Display
 ClassGUID={4D36E968-E325-11CE-BFC1-08002BE10318}
 Provider=%Mfg%
-DriverVer=12/19/2026,5.2026.0.3
+DriverVer=12/19/2026,5.2026.0.6
 
 [DestinationDirs]
 DefaultDestDir=12
 Igfx2k.Copy=12
+Igfx2k.CopyDll=11
 
 [SourceDisksNames]
 1=%DiskName%,,,
 
 [SourceDisksFiles]
 igfx2k.sys=1
+igfx2kd.dll=1
 
 [Manufacturer]
 %Mfg%=IntelGfx
@@ -26,16 +28,19 @@ igfx2k.sys=1
 %Igfx2k.DeviceDesc%=Igfx2k.Install, PCI\VEN_8086&DEV_46D4
 
 [Igfx2k.Install]
-CopyFiles=Igfx2k.Copy
+CopyFiles=Igfx2k.Copy,Igfx2k.CopyDll
 
 [Igfx2k.Copy]
 igfx2k.sys,,,0x00000004
+
+[Igfx2k.CopyDll]
+igfx2kd.dll,,,0x00000004
 
 [Igfx2k.Install.SoftwareSettings]
 AddReg=Igfx2k.SoftwareSettings
 
 [Igfx2k.SoftwareSettings]
-HKR,,InstalledDisplayDrivers,%REG_MULTI_SZ%,framebuf
+HKR,,InstalledDisplayDrivers,%REG_MULTI_SZ%,igfx2kd
 HKR,,VgaCompatible,%REG_DWORD%,0
 HKR,,DefaultSettings.BitsPerPel,%REG_DWORD%,32
 HKR,,DefaultSettings.XResolution,%REG_DWORD%,1920

@@ -75,6 +75,8 @@ WIN2K_KERNEL_WHITELIST = {
         "KeReleaseSemaphore",
         "KeInitializeSpinLock",
         "KeInitializeDpc",
+        "KeSetTargetProcessorDpc",
+        "KeSetImportanceDpc",
         "KeInsertQueueDpc",
         "KeRemoveQueueDpc",
         "KeInitializeTimer",
@@ -119,6 +121,37 @@ WIN2K_KERNEL_WHITELIST = {
         "VideoPortUnmapMemory",
         "VideoPortWriteRegisterBufferUchar",
         "VideoPortZeroMemory",
+    },
+    "win32k.sys": {
+        "CLIPOBJ_bEnum",
+        "CLIPOBJ_cEnumStart",
+        "EngAllocMem",
+        "EngAlphaBlend",
+        "EngAssociateSurface",
+        "EngBitBlt",
+        "EngCopyBits",
+        "EngCreateBitmap",
+        "EngCreateDeviceSurface",
+        "EngCreatePalette",
+        "EngDeletePalette",
+        "EngDeleteSurface",
+        "EngDeviceIoControl",
+        "EngFillPath",
+        "EngFreeMem",
+        "EngGradientFill",
+        "EngLineTo",
+        "EngLockSurface",
+        "EngPaint",
+        "EngPlgBlt",
+        "EngStretchBlt",
+        "EngStretchBltROP",
+        "EngStrokeAndFillPath",
+        "EngStrokePath",
+        "EngTextOut",
+        "EngTransparentBlt",
+        "EngUnlockSurface",
+        "PALOBJ_cGetColors",
+        "PATHOBJ_vGetBounds",
     },
     "scsiport.sys": {
         "ScsiPortCompleteRequest",
@@ -394,6 +427,9 @@ def main() -> int:
 
     for sys_path in sorted(glob.glob(os.path.join(dist_dir, "*.sys"))):
         all_errs.extend(verify_pe_win2k(sys_path, is_exe=False))
+
+    for dll_path in sorted(glob.glob(os.path.join(dist_dir, "*.dll"))):
+        all_errs.extend(verify_pe_win2k(dll_path, is_exe=False))
 
     exe_path = os.path.join(dist_dir, "lpiota2k.exe")
     if os.path.isfile(exe_path):

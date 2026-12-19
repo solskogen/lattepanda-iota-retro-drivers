@@ -9,7 +9,7 @@
  * CLI flags (case-insensitive):
  *   /S or /SILENT     Unattended silent install of selected groups (writes INSTALL.LOG)
  *   /NOREBOOT         Do not prompt to restart Windows on completion
- *   /NOIGFX           Skip Display driver (igfx2k.sys + inbox framebuf.dll)
+ *   /NOIGFX           Skip Display driver (igfx2k.sys + igfx2kd.dll)
  *   /XHCITAKEOVER     Enable xHCI full USB 3.2 takeover (internal disk boot only)
  *   /PREPAREBOOT      Pre-stage xhci2k + usbsto2k + emmc2k as Start=0 + CriticalDeviceDatabase
  *                     (run inside QEMU/VirtualBox before moving disk to LattePanda Iota)
@@ -60,7 +60,7 @@ static const char * const g_GroupLabels[NUM_GROUPS] = {
     "Intel eMMC SDHCI controller (emmc2k.sys)",
     "Intel xHCI USB 3.2 (xhci2k.sys + usbsto2k.sys boot BOT)",
     "Intel HD Audio + Realtek ALC269VC (hda2k.sys)",
-    "Intel Display VBE/GOP Miniport (igfx2k.sys + inbox framebuf.dll)",
+    "Intel Display VBE/GOP Miniport (igfx2k.sys + shadow igfx2kd.dll)",
     "Networking: Realtek RTL8168h GbE + RTL8153 USB GbE",
     "Platform buses && RP2040 CDC (I2C, SMBus, SPI, MEI, PMT, GPIO, COM5)"
 };
@@ -354,6 +354,12 @@ static BOOL install_pass(unsigned int passMask, BOOL *pNeedReboot) {
     SP_DEVINFO_DATA devData;
     DWORD idx;
     BOOL anyErr = FALSE;
+    unsigned char hwidDone[HWID_COUNT];
+    unsigned int hi;
+
+    for (hi = 0; hi < HWID_COUNT; hi++) {
+        hwidDone[hi] = 0;
+    }
 
     hSet = SetupDiGetClassDevsA(NULL, NULL, NULL, DIGCF_ALLCLASSES | DIGCF_PRESENT);
     if (hSet == INVALID_HANDLE_VALUE) {
@@ -384,6 +390,11 @@ static BOOL install_pass(unsigned int passMask, BOOL *pNeedReboot) {
                     BOOL reboot = FALSE;
                     if ((he->group_bit & passMask) == 0u) continue;
                     if (!hwid_matches_inf(cur, he->hwid)) continue;
+                    if (hwidDone[h]) {
+                        matched = TRUE;
+                        break;
+                    }
+                    hwidDone[h] = 1;
 
                     s_join_path(g_TmpPath, sizeof(g_TmpPath), g_StageDir, he->inf_name);
                     s_copy(g_LineBuf, sizeof(g_LineBuf), "Updating ");

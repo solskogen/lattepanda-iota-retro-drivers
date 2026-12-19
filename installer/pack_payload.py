@@ -89,9 +89,10 @@ PAYLOAD_MANIFEST_WIN2K = [
     # Audio HDA + ALC269VC
     ("hda2k.inf",                    "hda2k.inf",              GRP_AUDIO,    DEST_INF),
     ("hda2k.sys",                    "hda2k.sys",              GRP_AUDIO,    DEST_SYS_DRIVERS),
-    # Display Video Miniport (pairs with inbox framebuf.dll)
+    # Display Video Miniport + Shadow-Buffered GDI Display Driver
     ("igfx2k.inf",                   "igfx2k.inf",             GRP_DISPLAY,  DEST_INF),
     ("igfx2k.sys",                   "igfx2k.sys",             GRP_DISPLAY,  DEST_SYS_DRIVERS),
+    ("igfx2kd.dll",                  "igfx2kd.dll",            GRP_DISPLAY,  DEST_SYSTEM),
     # Networking (RTL8168h + RTL8153)
     ("r8168_2k.inf",                 "r8168_2k.inf",           GRP_NET,      DEST_INF),
     ("r8168_2k.sys",                 "r8168_2k.sys",           GRP_NET,      DEST_SYS_DRIVERS),

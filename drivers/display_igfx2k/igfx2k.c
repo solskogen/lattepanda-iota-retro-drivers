@@ -9,9 +9,12 @@
  *     (never touches 00:02.0 BAR0, so ReBIOS never trips
  *     pci_virt_watch -> gpu_taken = true).
  *   - Under ReBIOS, locks to the native GOP mode (e.g. 1920x1080x32), waits
- *     60 ms for ReBIOS direct_update(), and optionally programs the shared
- *     3-strategy 8-slot MT_WC MTRR solver across ALL active CPUs ending on
- *     CPU 0 (BSP) LAST when EnableMtrrWc=1 (OFF by default).
+ *     60 ms for ReBIOS direct_update(), writes the "IGFXRDIR" ICA marker at
+ *     physical 0000:04F0 for hda2k.sys (via on-demand MmCached mapping), and
+ *     programs the shared 3-strategy 8-slot MT_WC MTRR solver across ALL
+ *     active CPUs via a synchronized DPC MP rendezvous ending on CPU 0 (BSP)
+ *     LAST (ON by default under ReBIOS; set DisableMtrrWc=1 or EnableMtrrWc=0
+ *     in the service key to opt out).
  *   - Outside ReBIOS (QEMU/standard VBE BIOS), enumerates all valid LFB modes.
  */
 
@@ -67,6 +70,7 @@ __declspec(dllimport) VOID NTAPI KeRevertToUserAffinityThread(VOID);
 #define IGFX2K_MAX_MODES         64u
 #define IGFX2K_VDM_VBE_INFO_LIN  0x00004000UL
 #define IGFX2K_VDM_VBE_MODE_LIN  0x00004200UL
+#define IGFX2K_ICA_OFFSET        0x000004F0UL
 
 #pragma pack(push, 1)
 typedef struct _VBE_INFO_BLOCK {
@@ -131,6 +135,13 @@ typedef struct _VBE_MODE_INFO {
     ULONG  MaxPixelClock;
     UCHAR  Reserved2[189];
 } VBE_MODE_INFO;
+
+typedef struct _REBIOS_ICA_MARKER {
+    UCHAR  Magic[4];   /* "IGFX" */
+    UCHAR  State[4];   /* "RDIR" when direct GOP active */
+    USHORT Width;
+    USHORT Height;
+} REBIOS_ICA_MARKER;
 #pragma pack(pop)
 
 typedef struct _IGFX2K_MODE {
@@ -146,18 +157,31 @@ typedef struct _IGFX2K_MODE {
     UCHAR  BlueSize, BluePos;
 } IGFX2K_MODE;
 
+typedef struct _IGFX_MTRR_SYNC {
+    rebios_mtrr_plan_t Plan;
+    ULONG              MaskHi;
+    ULONG              DefLo;
+    volatile LONG      Phase;         /* 0=wait, 1=program APs, 2=release */
+    volatile LONG      Abort;         /* 1=abort safely */
+    volatile LONG      Arrived;
+    volatile LONG      ApsProgrammed;
+    volatile LONG      Done;
+} IGFX_MTRR_SYNC;
+
 typedef struct _IGFX2K_EXT {
-    BOOLEAN Probed;
-    BOOLEAN RebiosDetected;
-    BOOLEAN RebiosDirectActive;
-    BOOLEAN MtrrApplied;
-    BOOLEAN EnableMtrrWc;
-    ULONG   VramBase;
-    ULONG   VramSize;
-    ULONG   MapVramSize;
-    ULONG   ModeCount;
-    ULONG   CurrentMode;
-    IGFX2K_MODE Modes[IGFX2K_MAX_MODES];
+    BOOLEAN        Probed;
+    BOOLEAN        RebiosDetected;
+    BOOLEAN        RebiosDirectActive;
+    BOOLEAN        MtrrApplied;
+    BOOLEAN        EnableMtrrWc;
+    ULONG          VramBase;
+    ULONG          VramSize;
+    ULONG          MapVramSize;
+    ULONG          ModeCount;
+    ULONG          CurrentMode;
+    IGFX2K_MODE    Modes[IGFX2K_MAX_MODES];
+    KDPC           MtrrDpcs[32];
+    IGFX_MTRR_SYNC MtrrSync;
 } IGFX2K_EXT;
 
 /* ---- Inline CPU helpers (Ring-0 MTRR & IRQ save/restore) ---------------- */
@@ -198,6 +222,18 @@ static __inline VOID igfx_out8(USHORT port, UCHAR val) {
     __asm__ __volatile__("outb %0, %1" : : "a"(val), "Nd"(port));
 }
 
+static __inline VOID igfx_cpu_pause(VOID) {
+    __asm__ __volatile__("pause" ::: "memory");
+}
+
+static __inline VOID igfx_mb(VOID) {
+    __asm__ __volatile__("lock; addl $0, 0(%%esp)" ::: "memory", "cc");
+}
+
+static __inline VOID igfx_atomic_inc(volatile LONG *p) {
+    __asm__ __volatile__("lock; incl (%0)" : : "r"(p) : "memory", "cc");
+}
+
 static BOOLEAN igfx_vdm_read(ULONG lin, PVOID dst, ULONG len) {
     if (len == 0UL || lin >= 0x100000UL || len > 0x100000UL - lin) {
         return FALSE;
@@ -212,6 +248,32 @@ static BOOLEAN igfx_vdm_write(ULONG lin, const VOID *src, ULONG len) {
     }
     VideoPortWriteRegisterBufferUchar((PUCHAR)(ULONG_PTR)lin, (PUCHAR)src, len);
     return TRUE;
+}
+
+static VOID igfx_write_ica_marker(BOOLEAN active, USHORT w, USHORT h) {
+    PHYSICAL_ADDRESS pa;
+    volatile UCHAR *p0;
+    const UCHAR *src;
+    REBIOS_ICA_MARKER m;
+    ULONG i;
+
+    pa.QuadPart = 0LL;
+    p0 = (volatile UCHAR *)MmMapIoSpace(pa, 0x1000u, MmCached);
+    if (!p0) {
+        return;
+    }
+    VideoPortZeroMemory(&m, sizeof(m));
+    if (active) {
+        m.Magic[0] = 'I'; m.Magic[1] = 'G'; m.Magic[2] = 'F'; m.Magic[3] = 'X';
+        m.State[0] = 'R'; m.State[1] = 'D'; m.State[2] = 'I'; m.State[3] = 'R';
+        m.Width = w;
+        m.Height = h;
+    }
+    src = (const UCHAR *)&m;
+    for (i = 0; i < sizeof(m); i++) {
+        p0[IGFX2K_ICA_OFFSET + i] = src[i];
+    }
+    MmUnmapIoSpace((PVOID)p0, 0x1000u);
 }
 
 static VOID igfx_record_diag(PVOID HwDeviceExtension, ULONG stage, ULONG status) {
@@ -234,10 +296,16 @@ static VP_STATUS NTAPI igfx_reg_dword_cb(
     return NO_ERROR;
 }
 
-/* ---- ReBIOS SMP-safe Write-Combining MTRR setup ------------------------- */
+static VOID igfx_record_mtrr_diag(PVOID HwDeviceExtension, ULONG val) {
+    VideoPortSetRegistryParameters(HwDeviceExtension, L"DiagMtrr", &val, sizeof(val));
+}
 
-static VOID igfx_apply_mtrr_plan(const rebios_mtrr_plan_t *plan, ULONG mask_hi, ULONG def_lo) {
-    ULONG flags = igfx_irq_save();
+/* ---- ReBIOS SMP-safe Write-Combining MTRR setup (DPC MP rendezvous) ----- */
+
+/* Caller MUST already hold IF=0. ReBIOS emulates MTRRs purely in EPT and
+ * gpt_flush() wakes APs via host IPI even with guest IF=0, so no CR0.CD or
+ * WBINVD is needed. */
+static VOID igfx_apply_mtrr_plan_raw(const rebios_mtrr_plan_t *plan, ULONG mask_hi, ULONG def_lo) {
     ULONG cap_lo = 0, cap_hi = 0;
     ULONG var_cnt;
     ULONG i;
@@ -260,10 +328,50 @@ static VOID igfx_apply_mtrr_plan(const rebios_mtrr_plan_t *plan, ULONG mask_hi, 
     igfx_wrmsr(REBIOS_MSR_MTRR_DEF,
                (def_lo & REBIOS_MTRR_DEF_FE) | REBIOS_MTRR_DEF_E | plan->def_type,
                0UL);
-    igfx_irq_restore(flags);
 }
 
-static BOOLEAN igfx_rebios_mtrr_set_wc(ULONG fb_base, ULONG fb_size, ULONG fb_min_size) {
+static VOID NTAPI igfx_mtrr_ap_dpc(
+    PKDPC Dpc,
+    PVOID DeferredContext,
+    PVOID SystemArgument1,
+    PVOID SystemArgument2)
+{
+    IGFX_MTRR_SYNC *sync = (IGFX_MTRR_SYNC *)DeferredContext;
+    ULONG flags;
+
+    UNREFERENCED_PARAMETER(Dpc);
+    UNREFERENCED_PARAMETER(SystemArgument1);
+    UNREFERENCED_PARAMETER(SystemArgument2);
+
+    flags = igfx_irq_save();
+    igfx_atomic_inc(&sync->Arrived);
+
+    while (sync->Phase == 0 && sync->Abort == 0) {
+        igfx_cpu_pause();
+    }
+    if (sync->Abort != 0) {
+        igfx_irq_restore(flags);
+        igfx_atomic_inc(&sync->Done);
+        return;
+    }
+
+    igfx_apply_mtrr_plan_raw(&sync->Plan, sync->MaskHi, sync->DefLo);
+    igfx_atomic_inc(&sync->ApsProgrammed);
+
+    while (sync->Phase < 2) {
+        igfx_cpu_pause();
+    }
+    igfx_irq_restore(flags);
+    igfx_atomic_inc(&sync->Done);
+}
+
+static BOOLEAN igfx_rebios_mtrr_set_wc(
+    PVOID HwDeviceExtension,
+    IGFX2K_EXT *ext,
+    ULONG fb_base,
+    ULONG fb_size,
+    ULONG fb_min_size)
+{
     ULONG eax = 0, ebx = 0, ecx = 0, edx = 0;
     ULONG cap_lo = 0, cap_hi = 0;
     ULONG def_lo = 0, def_hi = 0;
@@ -276,16 +384,22 @@ static BOOLEAN igfx_rebios_mtrr_set_wc(ULONG fb_base, ULONG fb_size, ULONG fb_mi
     BOOLEAN fb_in_uc = FALSE;
     ULONG chosen_cov = 0UL;
     rebios_mtrr_plan_t best;
+    IGFX_MTRR_SYNC *sync = &ext->MtrrSync;
     KAFFINITY active;
-    LONG cpu;
+    LONG ap_count = 0;
+    LONG queued_count = 0;
+    UCHAR queued[32];
+    ULONG cpu;
     ULONG i;
 
     if (fb_base <= 0x100000UL || (fb_base & 0xFFFUL) != 0UL || fb_size < 0x100000UL) {
+        igfx_record_mtrr_diag(HwDeviceExtension, 0xE0000001UL);
         return FALSE;
     }
 
     igfx_cpuid(1UL, &eax, &ebx, &ecx, &edx);
     if ((edx & (1UL << 12)) == 0UL) {
+        igfx_record_mtrr_diag(HwDeviceExtension, 0xE0000002UL);
         return FALSE;
     }
 
@@ -304,12 +418,14 @@ static BOOLEAN igfx_rebios_mtrr_set_wc(ULONG fb_base, ULONG fb_size, ULONG fb_mi
     igfx_rdmsr(REBIOS_MSR_MTRRCAP, &cap_lo, &cap_hi);
     var_cnt = cap_lo & 0xFFUL;
     if (var_cnt < 2UL || var_cnt > 16UL || (cap_lo & (1UL << 10)) == 0UL) {
+        igfx_record_mtrr_diag(HwDeviceExtension, 0xE0000003UL);
         KeRevertToUserAffinityThread();
         return FALSE;
     }
 
     igfx_rdmsr(REBIOS_MSR_MTRR_DEF, &def_lo, &def_hi);
     if ((def_lo & REBIOS_MTRR_DEF_E) == 0UL || (def_lo & 0xFFUL) != REBIOS_MTRR_TYPE_WB) {
+        igfx_record_mtrr_diag(HwDeviceExtension, 0xE0000004UL);
         KeRevertToUserAffinityThread();
         return FALSE;
     }
@@ -328,12 +444,14 @@ static BOOLEAN igfx_rebios_mtrr_set_wc(ULONG fb_base, ULONG fb_size, ULONG fb_mi
             have_mask_hi = TRUE;
         }
         if (b_hi != 0UL || (b_lo & 0xFFUL) != REBIOS_MTRR_TYPE_UC) {
+            igfx_record_mtrr_diag(HwDeviceExtension, 0xE0000005UL);
             KeRevertToUserAffinityThread();
             return FALSE;
         }
         r_base = b_lo & 0xFFFFF000UL;
         r_size = rebios_mtrr_mask_to_size(m_lo);
         if (r_size == 0UL || (r_size & (r_size - 1UL)) != 0UL) {
+            igfx_record_mtrr_diag(HwDeviceExtension, 0xE0000006UL);
             KeRevertToUserAffinityThread();
             return FALSE;
         }
@@ -350,26 +468,121 @@ static BOOLEAN igfx_rebios_mtrr_set_wc(ULONG fb_base, ULONG fb_size, ULONG fb_mi
     }
 
     if (!fb_in_uc || tolud == 0UL || tolud == 0xFFFFFFFFUL || fb_base < tolud) {
+        igfx_record_mtrr_diag(HwDeviceExtension, 0xE0000007UL);
         KeRevertToUserAffinityThread();
         return FALSE;
     }
 
     if (!rebios_mtrr_solve_with_fallback(tolud, fb_base, fb_size, fb_min_size,
                                          var_cnt, &best, &chosen_cov)) {
+        igfx_record_mtrr_diag(HwDeviceExtension, 0xE0000008UL);
         KeRevertToUserAffinityThread();
         return FALSE;
     }
 
-    /* Apply to APs first and CPU 0 (BSP) LAST so ReBIOS mtrr_changed() updates EPT. */
     active = KeQueryActiveProcessors();
-    for (cpu = 31; cpu >= 0; cpu--) {
-        if (active & ((KAFFINITY)1u << (ULONG)cpu)) {
-            KeSetSystemAffinityThread((KAFFINITY)1u << (ULONG)cpu);
-            igfx_apply_mtrr_plan(&best, mask_hi, def_lo);
+    for (cpu = 1; cpu < 32; cpu++) {
+        if (active & ((KAFFINITY)1u << cpu)) {
+            ap_count++;
         }
     }
+
+    if (ap_count == 0) {
+        ULONG flags = igfx_irq_save();
+        igfx_apply_mtrr_plan_raw(&best, mask_hi, def_lo);
+        igfx_irq_restore(flags);
+        igfx_record_mtrr_diag(HwDeviceExtension, chosen_cov);
+        KeRevertToUserAffinityThread();
+        return TRUE;
+    }
+
+    /* Multi-processor (4-core halmacpi.dll): synchronized DPC rendezvous so
+     * all APs pause with IF=0, program identical MTRRs, and wait while CPU 0
+     * (BSP) writes MTRRs LAST and triggers ReBIOS gpt_guest_types()/gpt_flush(). */
+    VideoPortZeroMemory(sync, sizeof(*sync));
+    VideoPortZeroMemory(queued, sizeof(queued));
+    sync->Plan = best;
+    sync->MaskHi = mask_hi;
+    sync->DefLo = def_lo;
+    igfx_mb();
+
+    for (cpu = 1; cpu < 32; cpu++) {
+        if (active & ((KAFFINITY)1u << cpu)) {
+            KeInitializeDpc(&ext->MtrrDpcs[cpu], igfx_mtrr_ap_dpc, sync);
+            KeSetTargetProcessorDpc(&ext->MtrrDpcs[cpu], (CCHAR)cpu);
+            KeSetImportanceDpc(&ext->MtrrDpcs[cpu], HighImportance);
+            if (KeInsertQueueDpc(&ext->MtrrDpcs[cpu], NULL, NULL)) {
+                queued[cpu] = 1u;
+                queued_count++;
+            }
+        }
+    }
+
+    if (queued_count != ap_count) {
+        LONG expected_done = queued_count;
+        sync->Abort = 1;
+        igfx_mb();
+        for (cpu = 1; cpu < 32; cpu++) {
+            if (queued[cpu] && KeRemoveQueueDpc(&ext->MtrrDpcs[cpu])) {
+                expected_done--;
+            }
+        }
+        while (sync->Done < expected_done) {
+            igfx_cpu_pause();
+        }
+        igfx_record_mtrr_diag(HwDeviceExtension, 0xE0000098UL);
+        KeRevertToUserAffinityThread();
+        return FALSE;
+    }
+
+    {
+        KIRQL oldIrql = KfRaiseIrql(DISPATCH_LEVEL);
+        ULONG spins;
+        ULONG flags;
+
+        for (spins = 0; spins < 200000000UL && sync->Arrived < queued_count; spins++) {
+            igfx_cpu_pause();
+        }
+        if (sync->Arrived < queued_count) {
+            LONG expected_done = queued_count;
+            sync->Abort = 1;
+            igfx_mb();
+            for (cpu = 1; cpu < 32; cpu++) {
+                if (queued[cpu] && KeRemoveQueueDpc(&ext->MtrrDpcs[cpu])) {
+                    expected_done--;
+                }
+            }
+            KfLowerIrql(oldIrql);
+            while (sync->Done < expected_done) {
+                igfx_cpu_pause();
+            }
+            igfx_record_mtrr_diag(HwDeviceExtension, 0xE0000099UL);
+            KeRevertToUserAffinityThread();
+            return FALSE;
+        }
+
+        flags = igfx_irq_save();
+        sync->Phase = 1;
+        igfx_mb();
+        while (sync->ApsProgrammed < queued_count) {
+            igfx_cpu_pause();
+        }
+
+        /* CPU 0 (BSP) writes LAST so ReBIOS updates EPT while all APs wait. */
+        igfx_apply_mtrr_plan_raw(&sync->Plan, sync->MaskHi, sync->DefLo);
+
+        sync->Phase = 2;
+        igfx_mb();
+        igfx_irq_restore(flags);
+        KfLowerIrql(oldIrql);
+
+        while (sync->Done < queued_count) {
+            igfx_cpu_pause();
+        }
+    }
+
+    igfx_record_mtrr_diag(HwDeviceExtension, chosen_cov);
     KeRevertToUserAffinityThread();
-    (void)chosen_cov;
     return TRUE;
 }
 
@@ -694,7 +907,8 @@ static VP_STATUS NTAPI Igfx2kFindAdapter(
     PUCHAR Again)
 {
     IGFX2K_EXT *ext = (IGFX2K_EXT *)HwDeviceExtension;
-    ULONG enableMtrr = 0UL;
+    ULONG enableMtrr = 1UL;
+    ULONG disableMtrr = 0UL;
 
     UNREFERENCED_PARAMETER(HwContext);
     UNREFERENCED_PARAMETER(ArgumentString);
@@ -715,7 +929,9 @@ static VP_STATUS NTAPI Igfx2kFindAdapter(
 
     VideoPortGetRegistryParameters(HwDeviceExtension, L"EnableMtrrWc", FALSE,
                                    igfx_reg_dword_cb, &enableMtrr);
-    ext->EnableMtrrWc = (enableMtrr != 0UL) ? TRUE : FALSE;
+    VideoPortGetRegistryParameters(HwDeviceExtension, L"DisableMtrrWc", FALSE,
+                                   igfx_reg_dword_cb, &disableMtrr);
+    ext->EnableMtrrWc = (enableMtrr != 0UL && disableMtrr == 0UL) ? TRUE : FALSE;
 
     /* Do NOT call VideoPortInt10 here; CSRSS VDM is not initialized until
      * right before Igfx2kInitialize runs. */
@@ -884,11 +1100,13 @@ static BOOLEAN NTAPI Igfx2kStartIO(PVOID HwDeviceExtension, PVIDEO_REQUEST_PACKE
                     VideoPortStallExecution(1000u);
                 }
                 ext->RebiosDirectActive = TRUE;
+                igfx_write_ica_marker(TRUE, m->Width, m->Height);
             }
         }
 
         if (ext->EnableMtrrWc && ext->RebiosDetected && !ext->MtrrApplied) {
-            if (igfx_rebios_mtrr_set_wc(ext->VramBase, ext->VramSize, m->FrameBytes)) {
+            if (igfx_rebios_mtrr_set_wc(HwDeviceExtension, ext,
+                                        ext->VramBase, ext->VramSize, m->FrameBytes)) {
                 ext->MtrrApplied = TRUE;
             }
         }
@@ -1001,6 +1219,7 @@ static BOOLEAN NTAPI Igfx2kStartIO(PVOID HwDeviceExtension, PVIDEO_REQUEST_PACKE
         VIDEO_X86_BIOS_ARGUMENTS regs;
         if (ext->RebiosDetected) {
             ext->RebiosDirectActive = FALSE;
+            igfx_write_ica_marker(FALSE, 0, 0);
         }
         VideoPortZeroMemory(&regs, sizeof(regs));
         regs.Eax = 0x0003UL;
