@@ -447,6 +447,54 @@ void test_main(void) {
                 g_hda.hdmi.paths[1].is_dp == 1u,
                 "hda_hdmi_refresh_sense did not update pin 0x06 DP state");
 
+    /* Verify software master volume Q15 table & soft-vol mode (no analog double-attenuation) */
+    {
+        int32_t min_db = 0, max_db = 0;
+        uint32_t step_db = 0;
+        uint16_t prev = 32768u;
+        int32_t db;
+
+        TEST_ASSERT(hda_ks_db_to_q15(6 * 65536) == 32768u, "q15(+6dB)");
+        TEST_ASSERT(hda_ks_db_to_q15(0) == 32768u, "q15(0dB)");
+        TEST_ASSERT(hda_ks_db_to_q15(-6 * 65536) == 16423u, "q15(-6dB)");
+        TEST_ASSERT(hda_ks_db_to_q15(-12 * 65536) == 8231u, "q15(-12dB)");
+        TEST_ASSERT(hda_ks_db_to_q15(-24 * 65536) == 2068u, "q15(-24dB)");
+        TEST_ASSERT(hda_ks_db_to_q15(-48 * 65536) == 130u, "q15(-48dB)");
+        TEST_ASSERT(hda_ks_db_to_q15(-96 * 65536) == 0u, "q15(-96dB)");
+        TEST_ASSERT(hda_ks_db_to_q15((int32_t)0x80000000u) == 0u, "q15(INT32_MIN)");
+        for (db = 0; db >= -96 * 65536; db -= 32768) {
+            uint16_t g = hda_ks_db_to_q15(db);
+            TEST_ASSERT(g <= prev, "q15 table not monotonic at db=%d", db);
+            prev = g;
+        }
+
+        hda_set_soft_vol_mode(&g_hda, 1u);
+        hda_get_output_vol_range(&g_hda, &min_db, &max_db, &step_db);
+        TEST_ASSERT(min_db == -64 * 65536 && max_db == 0 && step_db == 32768u,
+                    "soft vol range mismatch: min=%d max=%d step=%u", min_db, max_db, step_db);
+
+        hda_set_output_volume(&g_hda, -1, -12 * 65536);
+        TEST_ASSERT(hda_get_output_volume(&g_hda, 0) == -12 * 65536 &&
+                    hda_get_output_volume(&g_hda, 1) == -12 * 65536,
+                    "soft vol did not store -12 dB");
+        TEST_ASSERT((g_alc_out_l[0x02u] & HDA_AMP_GAIN_MASK) == 64u &&
+                    (g_alc_out_l[0x03u] & HDA_AMP_GAIN_MASK) == 64u,
+                    "soft vol should keep analog DACs at unity 0 dB (64)");
+
+        hda_set_output_mute(&g_hda, 1u);
+        TEST_ASSERT((g_alc_out_l[0x02u] & HDA_AMP_MUTE) &&
+                    g_hdmi_pinctl[0x04u] == 0u &&
+                    (g_hdmi_out_l[0x04u] & HDA_AMP_MUTE),
+                    "soft vol mute did not mute analog + HDMI");
+        hda_set_output_mute(&g_hda, 0u);
+        TEST_ASSERT(!(g_alc_out_l[0x02u] & HDA_AMP_MUTE) &&
+                    (g_alc_out_l[0x02u] & HDA_AMP_GAIN_MASK) == 64u &&
+                    g_hdmi_pinctl[0x04u] == HDA_PINCTL_OUT_EN &&
+                    !(g_hdmi_out_l[0x04u] & HDA_AMP_MUTE),
+                    "soft vol unmute did not restore analog unity + HDMI");
+        hda_set_soft_vol_mode(&g_hda, 0u);
+    }
+
     hda_shutdown(&g_hda);
     test_pass("hda_hdmi");
 }

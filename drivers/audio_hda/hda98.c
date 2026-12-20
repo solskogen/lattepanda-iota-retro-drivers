@@ -72,6 +72,8 @@ static const GUID MY_IID_IMiniportWaveCyclicStream =
     { 0xB4C90A28, 0x5791, 0x11D0, { 0x86,0xF9,0x00,0xA0,0xC9,0x11,0xB5,0x44 } };
 static const GUID MY_IID_IMiniportTopology =
     { 0xB4C90A31, 0x5791, 0x11D0, { 0x86,0xF9,0x00,0xA0,0xC9,0x11,0xB5,0x44 } };
+static const GUID MY_IID_IDmaChannel =
+    { 0x22C6AC61, 0x851B, 0x11D0, { 0x9A,0x7F,0x00,0xAA,0x00,0x38,0xAC,0xFE } };
 
 static const GUID MY_KSCATEGORY_AUDIO =
     { 0x6994AD04, 0x93EF, 0x11D0, { 0xA3,0xCC,0x00,0xA0,0xC9,0x22,0x31,0x96 } };
@@ -118,6 +120,10 @@ typedef struct _HDA_HW {
     PVOID            GpuMmioBase;
     ULONG            GpuMmioLength;
     BOOLEAN          HdmiEnabled;
+    BOOLEAN          SoftVolActive;
+    volatile LONG    SoftGainL;
+    volatile LONG    SoftGainR;
+    volatile LONG    SoftMute;
     LONG             GpuIgfxInitState; /* 0 = uninitialized, 1 = initializing, 2 = ready */
     ULONG            GpuPipeCount;
     LONG             GpuPipes[4];
@@ -832,6 +838,198 @@ static VOID HdaSyncStreamStop(PHDA_HW hw, hda_stream_t *stream) {
 }
 
 /* =========================================================================
+ * IDmaChannel Wrapper (Software Master Volume / Mute for HDMI + Analog)
+ * ========================================================================= */
+typedef VOID (NTAPI *PFN_IDMA_PHYSICAL_ADDRESS)(IDmaChannel *This, PHYSICAL_ADDRESS *OutPhys);
+
+static VOID HdaRefreshSoftGain(PHDA_HW hw) {
+    int32_t lo = 0, hi = 0;
+    uint32_t step = 0;
+    LONG gl, gr;
+
+    hda_get_output_vol_range(&hw->Core, &lo, &hi, &step);
+    gl = (hw->Core.out_vol_l <= lo) ? 0L : (LONG)hda_ks_db_to_q15(hw->Core.out_vol_l);
+    gr = (hw->Core.out_vol_r <= lo) ? 0L : (LONG)hda_ks_db_to_q15(hw->Core.out_vol_r);
+    hw->SoftGainL = gl;
+    hw->SoftGainR = gr;
+    hw->SoftMute  = hw->Core.out_mute ? 1L : 0L;
+}
+
+typedef struct _HDA_DMA_WRAPPER {
+    const IDmaChannelVtbl *lpVtbl;
+    LONG                   RefCount;
+    PDMACHANNEL            Inner;
+    PHDA_HW                Hw;
+    volatile LONG          Channels;
+    volatile LONG          BitsPerSample;
+} HDA_DMA_WRAPPER, *PHDA_DMA_WRAPPER;
+
+static NTSTATUS NTAPI DmaWrap_QueryInterface(IDmaChannel *This, REFIID iid, PVOID *ppv) {
+    if (GuidEq(iid, &MY_IID_IUnknown) || GuidEq(iid, &MY_IID_IDmaChannel)) {
+        *ppv = This;
+        This->lpVtbl->AddRef(This);
+        return STATUS_SUCCESS;
+    }
+    *ppv = NULL;
+    return STATUS_INVALID_PARAMETER;
+}
+
+static ULONG NTAPI DmaWrap_AddRef(IDmaChannel *This) {
+    return (ULONG)InterlockedIncrement(&((PHDA_DMA_WRAPPER)This)->RefCount);
+}
+
+static ULONG NTAPI DmaWrap_Release(IDmaChannel *This) {
+    PHDA_DMA_WRAPPER w = (PHDA_DMA_WRAPPER)This;
+    LONG r = InterlockedDecrement(&w->RefCount);
+    if (r == 0) {
+        if (w->Inner) w->Inner->lpVtbl->Release(w->Inner);
+        if (w->Hw) HdaHwRelease(w->Hw);
+        W98Free(w);
+    }
+    return (ULONG)r;
+}
+
+static NTSTATUS NTAPI DmaWrap_AllocateBuffer(
+    IDmaChannel *This, ULONG BufferSize, PPHYSICAL_ADDRESS PhysicalAddressConstraint)
+{
+    PHDA_DMA_WRAPPER w = (PHDA_DMA_WRAPPER)This;
+    return w->Inner->lpVtbl->AllocateBuffer(w->Inner, BufferSize, PhysicalAddressConstraint);
+}
+
+static void NTAPI DmaWrap_FreeBuffer(IDmaChannel *This) {
+    PHDA_DMA_WRAPPER w = (PHDA_DMA_WRAPPER)This;
+    w->Inner->lpVtbl->FreeBuffer(w->Inner);
+}
+
+static ULONG NTAPI DmaWrap_TransferCount(IDmaChannel *This) {
+    PHDA_DMA_WRAPPER w = (PHDA_DMA_WRAPPER)This;
+    return w->Inner->lpVtbl->TransferCount(w->Inner);
+}
+
+static ULONG NTAPI DmaWrap_MaximumBufferSize(IDmaChannel *This) {
+    PHDA_DMA_WRAPPER w = (PHDA_DMA_WRAPPER)This;
+    return w->Inner->lpVtbl->MaximumBufferSize(w->Inner);
+}
+
+static ULONG NTAPI DmaWrap_AllocatedBufferSize(IDmaChannel *This) {
+    PHDA_DMA_WRAPPER w = (PHDA_DMA_WRAPPER)This;
+    return w->Inner->lpVtbl->AllocatedBufferSize(w->Inner);
+}
+
+static ULONG NTAPI DmaWrap_BufferSize(IDmaChannel *This) {
+    PHDA_DMA_WRAPPER w = (PHDA_DMA_WRAPPER)This;
+    return w->Inner->lpVtbl->BufferSize(w->Inner);
+}
+
+static void NTAPI DmaWrap_SetBufferSize(IDmaChannel *This, ULONG BufferSize) {
+    PHDA_DMA_WRAPPER w = (PHDA_DMA_WRAPPER)This;
+    w->Inner->lpVtbl->SetBufferSize(w->Inner, BufferSize);
+}
+
+static PVOID NTAPI DmaWrap_SystemAddress(IDmaChannel *This) {
+    PHDA_DMA_WRAPPER w = (PHDA_DMA_WRAPPER)This;
+    return w->Inner->lpVtbl->SystemAddress(w->Inner);
+}
+
+static PPHYSICAL_ADDRESS NTAPI DmaWrap_PhysicalAddress(IDmaChannel *This, PPHYSICAL_ADDRESS OutPhys) {
+    PHDA_DMA_WRAPPER w = (PHDA_DMA_WRAPPER)This;
+    ((PFN_IDMA_PHYSICAL_ADDRESS)(PVOID)w->Inner->lpVtbl->PhysicalAddress)(w->Inner, OutPhys);
+    return OutPhys;
+}
+
+static PADAPTER_OBJECT NTAPI DmaWrap_GetAdapterObject(IDmaChannel *This) {
+    PHDA_DMA_WRAPPER w = (PHDA_DMA_WRAPPER)This;
+    return w->Inner->lpVtbl->GetAdapterObject(w->Inner);
+}
+
+static void NTAPI DmaWrap_CopyTo(IDmaChannel *This, PVOID Destination, PVOID Source, ULONG ByteCount) {
+    PHDA_DMA_WRAPPER w = (PHDA_DMA_WRAPPER)This;
+    LONG mute, gl, gr, ch, bits;
+
+    if (!Destination || !Source || ByteCount == 0u)
+        return;
+
+    mute = w->Hw->SoftMute;
+    gl   = w->Hw->SoftGainL;
+    gr   = w->Hw->SoftGainR;
+    if (mute != 0 || (gl <= 0 && gr <= 0)) {
+        RtlZeroMemory(Destination, ByteCount);
+        return;
+    }
+    if (gl >= 32768L && gr >= 32768L) {
+        w->Inner->lpVtbl->CopyTo(w->Inner, Destination, Source, ByteCount);
+        return;
+    }
+
+    ch   = w->Channels;
+    bits = w->BitsPerSample;
+    if (bits == 16 && (ByteCount & 1u) == 0u) {
+        ULONG samples = ByteCount >> 1;
+        const SHORT *src = (const SHORT *)Source;
+        SHORT *dst = (SHORT *)Destination;
+        ULONG k;
+
+        if (ch == 2) {
+            PVOID dmaBase = w->Inner->lpVtbl->SystemAddress(w->Inner);
+            ULONG bufSize = w->Inner->lpVtbl->BufferSize(w->Inner);
+            ULONG phase = 0u;
+
+            if (dmaBase != NULL && bufSize > 0u) {
+                ULONG_PTR baseAddr = (ULONG_PTR)dmaBase;
+                ULONG_PTR dstAddr  = (ULONG_PTR)Destination;
+                if (dstAddr >= baseAddr && (dstAddr - baseAddr) < (ULONG_PTR)bufSize) {
+                    phase = (ULONG)(((dstAddr - baseAddr) >> 1) & 1u);
+                }
+            }
+            if (phase == 0u && (samples & 1u) == 0u) {
+                for (k = 0; k < samples; k += 2u) {
+                    dst[k]      = (SHORT)(((LONG)src[k]      * gl) >> 15);
+                    dst[k + 1u] = (SHORT)(((LONG)src[k + 1u] * gr) >> 15);
+                }
+            } else {
+                for (k = 0; k < samples; k++) {
+                    LONG g = ((phase + k) & 1u) ? gr : gl;
+                    dst[k] = (SHORT)(((LONG)src[k] * g) >> 15);
+                }
+            }
+            return;
+        }
+        if (ch == 1) {
+            LONG gm = (gl + gr) >> 1;
+            for (k = 0; k < samples; k++) {
+                dst[k] = (SHORT)(((LONG)src[k] * gm) >> 15);
+            }
+            return;
+        }
+    }
+
+    w->Inner->lpVtbl->CopyTo(w->Inner, Destination, Source, ByteCount);
+}
+
+static void NTAPI DmaWrap_CopyFrom(IDmaChannel *This, PVOID Destination, PVOID Source, ULONG ByteCount) {
+    PHDA_DMA_WRAPPER w = (PHDA_DMA_WRAPPER)This;
+    w->Inner->lpVtbl->CopyFrom(w->Inner, Destination, Source, ByteCount);
+}
+
+static const IDmaChannelVtbl g_DmaWrapVtbl = {
+    DmaWrap_QueryInterface,
+    DmaWrap_AddRef,
+    DmaWrap_Release,
+    DmaWrap_AllocateBuffer,
+    DmaWrap_FreeBuffer,
+    DmaWrap_TransferCount,
+    DmaWrap_MaximumBufferSize,
+    DmaWrap_AllocatedBufferSize,
+    DmaWrap_BufferSize,
+    DmaWrap_SetBufferSize,
+    DmaWrap_SystemAddress,
+    (PHYSICAL_ADDRESS (NTAPI *)(IDmaChannel *))(PVOID)DmaWrap_PhysicalAddress,
+    DmaWrap_GetAdapterObject,
+    DmaWrap_CopyTo,
+    DmaWrap_CopyFrom
+};
+
+/* =========================================================================
  * WaveCyclic Stream COM Object (Pure C VTable)
  * ========================================================================= */
 typedef struct _HDA_STREAM {
@@ -839,6 +1037,7 @@ typedef struct _HDA_STREAM {
     LONG                RefCount;
     PHDA_HW             Hw;
     PDMACHANNEL         DmaChannel;
+    PHDA_DMA_WRAPPER    DmaWrapper;
     hda_stream_t       *CoreStream;
     BOOLEAN             Capture;
     BOOLEAN             Armed;
@@ -872,14 +1071,16 @@ static ULONG NTAPI Stream_Release(IMiniportWaveCyclicStream *This) {
         if (s->Hw && s->Hw->MmioBase && s->CoreStream) {
             HdaSyncStreamStop(s->Hw, s->CoreStream);
         }
+        if (s->DmaWrapper) {
+            s->DmaWrapper->lpVtbl->Release((IDmaChannel *)s->DmaWrapper);
+            s->DmaWrapper = NULL;
+        }
         if (s->DmaChannel) s->DmaChannel->lpVtbl->Release(s->DmaChannel);
         if (s->Hw) HdaHwRelease(s->Hw);
         W98Free(s);
     }
     return (ULONG)r;
 }
-
-typedef VOID (NTAPI *PFN_IDMA_PHYSICAL_ADDRESS)(IDmaChannel *This, PHYSICAL_ADDRESS *OutPhys);
 
 static uint64_t HdaGetDmaPhysicalAddress(PDMACHANNEL DmaChannel, PVOID DmaVirt) {
     PHYSICAL_ADDRESS phys;
@@ -977,6 +1178,11 @@ static NTSTATUS NTAPI Stream_SetFormat(IMiniportWaveCyclicStream *This, PKSDATAF
     s->BlockAlign     = (USHORT)((s->Channels * s->BitsPerSample) / 8u);
     bps               = s->SampleRate * (ULONG)s->BlockAlign;
     s->AvgBytesPerSec = bps ? bps : 192000u;
+
+    if (s->DmaWrapper) {
+        s->DmaWrapper->Channels      = (LONG)s->Channels;
+        s->DmaWrapper->BitsPerSample = (LONG)s->BitsPerSample;
+    }
 
     return HdaProgramStream(s);
 }
@@ -1418,8 +1624,31 @@ static NTSTATUS NTAPI Mini_NewStream(
         return status;
     }
 
+    if (!Capture && m->Hw->SoftVolActive) {
+        PHDA_DMA_WRAPPER wrap = (PHDA_DMA_WRAPPER)W98AllocNonPaged(sizeof(HDA_DMA_WRAPPER));
+        if (!wrap) {
+            s->DmaChannel->lpVtbl->Release(s->DmaChannel);
+            HdaHwRelease(s->Hw);
+            W98Free(s);
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+        wrap->lpVtbl        = &g_DmaWrapVtbl;
+        wrap->RefCount      = 1;
+        wrap->Inner         = s->DmaChannel;
+        s->DmaChannel->lpVtbl->AddRef(s->DmaChannel);
+        wrap->Hw            = s->Hw;
+        HdaHwAddRef(s->Hw);
+        wrap->Channels      = (LONG)s->Channels;
+        wrap->BitsPerSample = (LONG)s->BitsPerSample;
+        s->DmaWrapper       = wrap;
+    }
+
     status = Stream_SetFormat((IMiniportWaveCyclicStream *)s, DataFormat);
     if (!NT_SUCCESS(status)) {
+        if (s->DmaWrapper) {
+            s->DmaWrapper->lpVtbl->Release((IDmaChannel *)s->DmaWrapper);
+            s->DmaWrapper = NULL;
+        }
         s->DmaChannel->lpVtbl->Release(s->DmaChannel);
         HdaHwRelease(s->Hw);
         W98Free(s);
@@ -1427,8 +1656,13 @@ static NTSTATUS NTAPI Mini_NewStream(
     }
 
     *Stream = (PMINIPORTWAVECYCLICSTREAM)s;
-    *DmaChannel = s->DmaChannel;
-    s->DmaChannel->lpVtbl->AddRef(s->DmaChannel);
+    if (s->DmaWrapper) {
+        *DmaChannel = (PDMACHANNEL)s->DmaWrapper;
+        s->DmaWrapper->lpVtbl->AddRef((IDmaChannel *)s->DmaWrapper);
+    } else {
+        *DmaChannel = s->DmaChannel;
+        s->DmaChannel->lpVtbl->AddRef(s->DmaChannel);
+    }
     *ServiceGroup = m->ServiceGroup;
     m->ServiceGroup->lpVtbl->AddRef(m->ServiceGroup);
     return STATUS_SUCCESS;
@@ -1563,10 +1797,12 @@ static NTSTATUS NTAPI Topo_PropertyVolume(PPCPROPERTY_REQUEST PropertyRequest) {
         if (PropertyRequest->Verb & KSPROPERTY_TYPE_SET) {
             int ch = (channel == 0) ? 0 : ((channel == 1) ? 1 : -1);
             KeAcquireSpinLock(&hw->VerbLock, &oldIrql);
-            if (isCapture)
+            if (isCapture) {
                 hda_set_input_volume(&hw->Core, ch, (int32_t)(*val));
-            else
+            } else {
                 hda_set_output_volume(&hw->Core, ch, (int32_t)(*val));
+                HdaRefreshSoftGain(hw);
+            }
             KeReleaseSpinLock(&hw->VerbLock, oldIrql);
             PropertyRequest->ValueSize = sizeof(LONG);
             return STATUS_SUCCESS;
@@ -1629,10 +1865,12 @@ static NTSTATUS NTAPI Topo_PropertyMute(PPCPROPERTY_REQUEST PropertyRequest) {
     if (PropertyRequest->Verb & KSPROPERTY_TYPE_SET) {
         uint8_t mute = (*(PLONG)PropertyRequest->Value != 0) ? 1u : 0u;
         KeAcquireSpinLock(&hw->VerbLock, &oldIrql);
-        if (isCapture)
+        if (isCapture) {
             hda_set_input_mute(&hw->Core, mute);
-        else
+        } else {
             hda_set_output_mute(&hw->Core, mute);
+            HdaRefreshSoftGain(hw);
+        }
         KeReleaseSpinLock(&hw->VerbLock, oldIrql);
         PropertyRequest->ValueSize = sizeof(LONG);
         return STATUS_SUCCESS;
@@ -1889,6 +2127,13 @@ static NTSTATUS NTAPI HdaStartDevice(
         HdaHwRelease(hw);
         return STATUS_IO_DEVICE_ERROR;
     }
+
+    if (hw->HdmiEnabled) {
+        hda_set_soft_vol_mode(&hw->Core, 1u);
+        hw->SoftVolActive = TRUE;
+    }
+    hda_set_output_volume(&hw->Core, -1, -12 * 65536);
+    HdaRefreshSoftGain(hw);
 
     /* Create and register WaveCyclic subdevice */
     status = PcNewPort(&wavePort, &MY_CLSID_PortWaveCyclic);

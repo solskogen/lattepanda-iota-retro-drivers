@@ -11,25 +11,25 @@ Single-file driver packs for the **LattePanda Iota** (Intel N150 / Alder Lake-N)
 > - **Windows 98 SE:** Working — native-GOP display (with fast Write-Combining), HDMI audio, onboard RTL8168h Ethernet, and `lpiota98.exe`.
 > - **Windows 2000 SP4:** Working — boots directly off a **USB 3.2 Gen 2 SSD (`174C:55AA`)** using `xhci2k` + `usbsto2k` + `/PREPAREBOOT`; accelerated `igfx2k.sys` + shadow-buffered `igfx2kd.dll` (4-CPU WC MTRR), HDMI audio, and `ACPI\ACPI0007` stub all verified on real hardware.
 > - **Windows XP (32-bit, SP2/SP3):** Prepared to share `dist/win2k/lpiota2k.exe` (NTx86.5.1 ACPI INF filtering, NDIS 5.1 OIDs, `xhci2k.sys` SafeBoot); real-hardware XP testing pending.
-> - **Windows XP x64 (NT 5.2, AMD64):** Working — verified on real 16 GB LattePanda Iota hardware under stock ReBIOS (`dist/winxp64/lpiotaxp64.exe`): accelerated `igfx2k.sys` + SSE2/XP-batched shadow `igfx2kd.dll` (~3.9 GB/s WC VRAM with `DEF_TYPE = MT_WB` preserving WB caching above 4 GiB), `ipmt2k.sys` Intel HWP autonomous turbo, and `ACPI\ACPI0007` stub (0% idle / ~2–6% window-drag CPU).
+> - **Windows XP x64 (NT 5.2, AMD64):** Working — verified on real 16 GB LattePanda Iota hardware under stock ReBIOS (`dist/winxp64/lpiotaxp64.exe`): accelerated `igfx2k.sys` + SSE2/XP-batched shadow `igfx2kd.dll` (~3.9 GB/s WC VRAM with `DEF_TYPE = MT_WB` preserving WB caching above 4 GiB), DirectDraw 2D HAL with virtual resolution/color-depth switching, built-in software Direct3D 7/8/9 HAL (`dxdiag` DirectDraw/Direct3D tests and fullscreen 3D screensavers working), HDMI audio with software Master Volume (`-12 dB` default), `ipmt2k.sys` Intel HWP autonomous turbo, and `ACPI\ACPI0007` stub (0% idle / ~2–6% window-drag CPU).
 
 ## Included Drivers
 
 | Device | Windows 98 SE | Win2k / XP x86 / XP x64 | Real-Hardware Status |
 |---|---|---|---|
-| Intel Graphics (`8086:46D4`) | `igfx98.drv` / `igfx98.vxd` + `vmhal9x.dll` | `igfx2k.sys` + `igfx2kd.dll` | Win98: **working** · Win2k: **working (WC MTRR + shadow)** · XP x64: **working (WC + >4 GiB WB + SSE2/batched shadow)** |
+| Intel Graphics (`8086:46D4`) | `igfx98.drv` / `igfx98.vxd` + `vmhal9x.dll` | `igfx2k.sys` + `igfx2kd.dll` | Win98: **working** · Win2k: **working (WC MTRR + shadow)** · XP x64: **working (WC + >4 GiB WB + DDraw 2D HAL + SW D3D 7/8/9 HAL + virtual 16/32-bit modes)** |
 | Intel xHCI USB 3.2 (`8086:54ED`) | `xhci98.sys` | `xhci2k.sys` | Win98: QEMU tested · Win2k / XP x64: **working (USB boot)** |
 | USB Mass Storage (`08/06/50`) | `usbsto98.sys` + `usbmsc98.pdr` | `usbsto2k.sys` | Win98: QEMU tested · Win2k / XP x64: **working (USB boot)** |
 | USB Hubs & HID | `NO_DRV` + inbox `INPUT.INF` | `NO_DRV` + inbox `HidUsb` | Win2k / XP x64: **bound** |
 | Intel eMMC SDHCI (`8086:54C4`) | `emmc98.mpd` | `emmc2k.sys` | Win98: QEMU tested · Win2k / XP x64: **bound** |
-| Intel HD Audio + HDMI (`8086:54C8`) | `hda98.sys` | `hda2k.sys` | Win98: **HDMI working** · Win2k / XP x64: **HDMI working** |
+| Intel HD Audio + HDMI (`8086:54C8`) | `hda98.sys` | `hda2k.sys` | Win98: **HDMI working** · Win2k / XP x64: **HDMI working (SW Master Vol, -12 dB default)** |
 | Realtek RTL8168h GbE (`10EC:8168`) | `r8168_98.sys` | `r8168_2k.sys` | Win98: **working** · Win2k / XP x64: **bound** |
 | Realtek RTL8153 USB GbE (`0BDA:8153`) | `r8153_98.sys` | `r8153_2k.sys` | Win2k / XP x64: **bound** · Win98: static checks |
 | RP2040 CDC Serial (`2E8A:0005`) | `rpcdc98.sys` (`COM5`) | `rpcdc2k.sys` (`COM5`) | Win2k / XP x64: **bound** · Win98: static checks |
 | I2C, SMBus, SPI, MEI, PMT, GPIO | `i2cdw98`, `i801sm98`, `spiint98`, `mei98`, `ipmt98`, `gpio98` | `i2cdw2k`, `i801sm2k`, `spiint2k`, `mei2k`, `ipmt2k`, `gpio2k` | Win2k / XP x64: **bound** (`ipmt2k` enables HWP; GPIO ACPI-only) |
 | Chipset & ACPI stubs | `lpiota_chipset.inf`, `lpiota_ports.inf`, `lpiota_acpi.inf` | `lpiota_chipset2k.inf`, `lpiota_acpi2k.inf` | Win2k: **working** · XP/XP x64: keeps inbox `PNP0C0C`/`PNP0C0E`, installs `ACPI0007` stub (**working on XP x64**) |
 
-*Note:* Native Intel Gen12 3D hardware acceleration is not implemented.
+*Note:* Native Intel Gen12 3D hardware acceleration is not implemented (Win2k/XP/XP x64 use `igfx2kd.dll`'s built-in DX7-class CPU Direct3D 7/8/9 HAL; Win98 uses `vmhal9x.dll`).
 
 ## Preparing the Drive & Installing ReBIOS
 

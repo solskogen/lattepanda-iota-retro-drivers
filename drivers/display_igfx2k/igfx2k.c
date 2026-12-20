@@ -79,8 +79,19 @@ __declspec(dllimport) VOID NTAPI KeRevertToUserAffinityThread(VOID);
 #define IGFX2K_VDM_VBE_INFO_LIN  0x00004000UL
 #define IGFX2K_VDM_VBE_MODE_LIN  0x00004200UL
 #define IGFX2K_ICA_OFFSET        0x000004F0UL
-#define IOCTL_IGFX_RECORD_SHADOW 0x00232004UL /* CTL_CODE(FILE_DEVICE_VIDEO, 0x801, METHOD_BUFFERED, FILE_ANY_ACCESS) */
-#define IOCTL_IGFX_RECORD_SYNC   0x00232008UL /* CTL_CODE(FILE_DEVICE_VIDEO, 0x802, METHOD_BUFFERED, FILE_ANY_ACCESS) */
+#define IOCTL_IGFX_RECORD_SHADOW     0x00232004UL /* CTL_CODE(FILE_DEVICE_VIDEO, 0x801, METHOD_BUFFERED, FILE_ANY_ACCESS) */
+#define IOCTL_IGFX_RECORD_SYNC       0x00232008UL /* CTL_CODE(FILE_DEVICE_VIDEO, 0x802, METHOD_BUFFERED, FILE_ANY_ACCESS) */
+#define IOCTL_IGFX_QUERY_NATIVE_MODE 0x0023200CUL /* CTL_CODE(FILE_DEVICE_VIDEO, 0x803, METHOD_BUFFERED, FILE_ANY_ACCESS) */
+
+typedef struct _IGFX_NATIVE_MODE_INFO {
+    ULONG Width;
+    ULONG Height;
+    ULONG Pitch;
+    ULONG Bpp;
+    ULONG FrameBytes;
+    ULONG IsVirtual;
+    ULONG HasVirtual16;
+} IGFX_NATIVE_MODE_INFO;
 
 #pragma pack(push, 1)
 typedef struct _VBE_INFO_BLOCK {
@@ -189,6 +200,8 @@ typedef struct _IGFX2K_EXT {
     ULONG          MapVramSize;
     ULONG          ModeCount;
     ULONG          CurrentMode;
+    IGFX2K_MODE    NativeMode;
+    BOOLEAN        HasVirtual16;
     IGFX2K_MODE    Modes[IGFX2K_MAX_MODES];
     KDPC           MtrrDpcs[IGFX_MAX_CPUS];
     IGFX_MTRR_SYNC MtrrSync;
@@ -1180,11 +1193,26 @@ static BOOLEAN igfx_probe_vbe_modes(PVOID HwDeviceExtension, IGFX2K_EXT *ext) {
     }
 
     /* Cap the mapped framebuffer window to avoid exhausting Win2k's 32-bit
-     * System PTE pool on a 256 MiB BAR; keep full ext->VramSize for MTRR. */
-    need = (max_mem + 0xFFFFFUL) & ~0xFFFFFUL;
+     * System PTE pool on a 256 MiB BAR, while reserving room for Primary +
+     * BackBuffer + Z-buffer + offscreen/texture Direct3D surfaces; keep full
+     * VramSize for MTRR. */
+#ifdef _WIN64
+    need = ((max_mem * 4UL + 0x1000000UL) + 0xFFFFFUL) & ~0xFFFFFUL;
     if (need < 0x1000000UL) {
         need = 0x1000000UL;
     }
+    if (need > 0x4000000UL) {
+        need = 0x4000000UL;
+    }
+#else
+    need = ((max_mem * 2UL + 0x800000UL) + 0xFFFFFUL) & ~0xFFFFFUL;
+    if (need < 0x1000000UL) {
+        need = 0x1000000UL;
+    }
+    if (need > 0x2000000UL) {
+        need = 0x2000000UL;
+    }
+#endif
     ext->MapVramSize = (ext->VramSize > 0UL && ext->VramSize < need) ? ext->VramSize : need;
 
     /* Under ReBIOS, lock exclusively to the native 32 bpp BGRX GOP mode so
@@ -1204,8 +1232,52 @@ static BOOLEAN igfx_probe_vbe_modes(PVOID HwDeviceExtension, IGFX2K_EXT *ext) {
             }
         }
         if (best_idx >= 0) {
+            static const struct { USHORT w, h, bpp; } kVirtModes[] = {
+                {  640u, 480u, 16u },
+                {  800u, 600u, 16u },
+                { 1024u, 768u, 16u },
+                {  640u, 480u, 32u },
+                {  800u, 600u, 32u },
+                { 1024u, 768u, 32u },
+            };
+            ULONG v;
             ext->Modes[0] = ext->Modes[best_idx];
             ext->ModeCount = 1u;
+            ext->NativeMode = ext->Modes[0];
+            ext->HasVirtual16 = FALSE;
+
+            for (v = 0; v < (ULONG)(sizeof(kVirtModes) / sizeof(kVirtModes[0])) &&
+                        ext->ModeCount < IGFX2K_MAX_MODES; v++) {
+                USHORT vw = kVirtModes[v].w;
+                USHORT vh = kVirtModes[v].h;
+                USHORT vbpp = kVirtModes[v].bpp;
+                IGFX2K_MODE *dst;
+                if (vw > ext->NativeMode.Width || vh > ext->NativeMode.Height) {
+                    continue;
+                }
+                if (vw == ext->NativeMode.Width && vh == ext->NativeMode.Height &&
+                    vbpp == ext->NativeMode.Bpp) {
+                    continue;
+                }
+                dst = &ext->Modes[ext->ModeCount++];
+                dst->ModeId = ext->NativeMode.ModeId;
+                dst->Width = vw;
+                dst->Height = vh;
+                dst->Bpp = vbpp;
+                dst->Pitch = (USHORT)(vw * (vbpp / 8u));
+                dst->PhysBase = ext->NativeMode.PhysBase;
+                dst->FrameBytes = (ULONG)dst->Pitch * (ULONG)vh;
+                if (vbpp == 16u) {
+                    dst->RedSize = 5u;   dst->RedPos = 11u;
+                    dst->GreenSize = 6u; dst->GreenPos = 5u;
+                    dst->BlueSize = 5u;  dst->BluePos = 0u;
+                    ext->HasVirtual16 = TRUE;
+                } else {
+                    dst->RedSize = 8u;   dst->RedPos = 16u;
+                    dst->GreenSize = 8u; dst->GreenPos = 8u;
+                    dst->BlueSize = 8u;  dst->BluePos = 0u;
+                }
+            }
         }
     }
     ext->Probed = TRUE;
@@ -1453,7 +1525,7 @@ static BOOLEAN NTAPI Igfx2kStartIO(PVOID HwDeviceExtension, PVIDEO_REQUEST_PACKE
         m = &ext->Modes[req];
 
         /* Skip redundant INT 10h 4F02h if ReBIOS direct-GOP is already locked */
-        if (!(ext->RebiosDetected && ext->RebiosDirectActive && req == ext->CurrentMode)) {
+        if (!(ext->RebiosDetected && ext->RebiosDirectActive)) {
 #ifdef _WIN64
             INT10_BIOS_ARGUMENTS regs;
             VP_STATUS st;
@@ -1486,13 +1558,18 @@ static BOOLEAN NTAPI Igfx2kStartIO(PVOID HwDeviceExtension, PVIDEO_REQUEST_PACKE
                     VideoPortStallExecution(1000u);
                 }
                 ext->RebiosDirectActive = TRUE;
-                igfx_write_ica_marker(TRUE, m->Width, m->Height);
+                if (ext->NativeMode.Width > 0u) {
+                    igfx_write_ica_marker(TRUE, ext->NativeMode.Width, ext->NativeMode.Height);
+                } else {
+                    igfx_write_ica_marker(TRUE, m->Width, m->Height);
+                }
             }
         }
 
         if (ext->EnableMtrrWc && ext->RebiosDetected && !ext->MtrrApplied) {
+            ULONG fbMin = (ext->NativeMode.FrameBytes > 0UL) ? ext->NativeMode.FrameBytes : m->FrameBytes;
             if (igfx_rebios_mtrr_set_wc(HwDeviceExtension, ext,
-                                        ext->VramBase, ext->VramSize, m->FrameBytes)) {
+                                        ext->VramBase, ext->VramSize, fbMin)) {
                 ext->MtrrApplied = TRUE;
             }
         }
@@ -1672,6 +1749,77 @@ static BOOLEAN NTAPI Igfx2kStartIO(PVOID HwDeviceExtension, PVIDEO_REQUEST_PACKE
         return TRUE;
     }
 
+    case IOCTL_VIDEO_SHARE_VIDEO_MEMORY: {
+        PVIDEO_SHARE_MEMORY shareMem;
+        PVIDEO_SHARE_MEMORY_INFORMATION shareInfo;
+        PHYSICAL_ADDRESS pa;
+        ULONG len;
+        ULONG inIoSpace;
+        PVOID va;
+        VP_STATUS st;
+
+        if (!igfx_ensure_probed(HwDeviceExtension, ext)) {
+            sb->Status = ERROR_DEV_NOT_EXIST;
+            return TRUE;
+        }
+        if (Vrp->InputBufferLength < sizeof(VIDEO_SHARE_MEMORY) ||
+            Vrp->OutputBufferLength < sizeof(VIDEO_SHARE_MEMORY_INFORMATION)) {
+            sb->Status = ERROR_INSUFFICIENT_BUFFER;
+            return TRUE;
+        }
+        shareMem = (PVIDEO_SHARE_MEMORY)Vrp->InputBuffer;
+        shareInfo = (PVIDEO_SHARE_MEMORY_INFORMATION)Vrp->OutputBuffer;
+
+        if (shareMem->ViewSize == 0UL ||
+            shareMem->ViewOffset >= ext->MapVramSize ||
+            shareMem->ViewSize > ext->MapVramSize - shareMem->ViewOffset) {
+            sb->Status = ERROR_INVALID_PARAMETER;
+            return TRUE;
+        }
+
+        {
+            PVOID mapProc = (shareMem->ProcessHandle != NULL)
+                            ? (PVOID)shareMem->ProcessHandle
+                            : (PVOID)(ULONG_PTR)-1;
+            pa.QuadPart = (LONGLONG)ext->VramBase + (LONGLONG)shareMem->ViewOffset;
+            len = shareMem->ViewSize;
+            va = mapProc;
+            inIoSpace = VIDEO_MEMORY_SPACE_MEMORY | VIDEO_MEMORY_SPACE_USER_MODE |
+                        VIDEO_MEMORY_SPACE_P6CACHE;
+            st = VideoPortMapMemory(HwDeviceExtension, pa, &len, &inIoSpace, &va);
+            if (st != NO_ERROR) {
+                len = shareMem->ViewSize;
+                va = mapProc;
+                inIoSpace = VIDEO_MEMORY_SPACE_MEMORY | VIDEO_MEMORY_SPACE_USER_MODE;
+                st = VideoPortMapMemory(HwDeviceExtension, pa, &len, &inIoSpace, &va);
+            }
+        }
+        if (st != NO_ERROR) {
+            sb->Status = st;
+            return TRUE;
+        }
+
+        shareInfo->SharedViewOffset = shareMem->ViewOffset;
+        shareInfo->SharedViewSize = len;
+        shareInfo->VirtualAddress = va;
+        sb->Information = sizeof(VIDEO_SHARE_MEMORY_INFORMATION);
+        sb->Status = NO_ERROR;
+        return TRUE;
+    }
+
+    case IOCTL_VIDEO_UNSHARE_VIDEO_MEMORY: {
+        PVIDEO_SHARE_MEMORY shareMem;
+        if (Vrp->InputBufferLength < sizeof(VIDEO_SHARE_MEMORY)) {
+            sb->Status = ERROR_INSUFFICIENT_BUFFER;
+            return TRUE;
+        }
+        shareMem = (PVIDEO_SHARE_MEMORY)Vrp->InputBuffer;
+        sb->Status = VideoPortUnmapMemory(HwDeviceExtension,
+                                          shareMem->RequestedVirtualAddress,
+                                          shareMem->ProcessHandle);
+        return TRUE;
+    }
+
     case IOCTL_IGFX_RECORD_SHADOW: {
         if (Vrp->InputBufferLength >= sizeof(ULONG) && Vrp->InputBuffer) {
             igfx_record_dword(HwDeviceExtension, L"DiagShadow", *(const ULONG *)Vrp->InputBuffer);
@@ -1689,6 +1837,28 @@ static BOOLEAN NTAPI Igfx2kStartIO(PVOID HwDeviceExtension, PVIDEO_REQUEST_PACKE
         } else {
             sb->Status = ERROR_INSUFFICIENT_BUFFER;
         }
+        return TRUE;
+    }
+
+    case IOCTL_IGFX_QUERY_NATIVE_MODE: {
+        IGFX_NATIVE_MODE_INFO *info;
+        if (Vrp->OutputBufferLength < sizeof(IGFX_NATIVE_MODE_INFO) || !Vrp->OutputBuffer) {
+            sb->Status = ERROR_INSUFFICIENT_BUFFER;
+            return TRUE;
+        }
+        info = (IGFX_NATIVE_MODE_INFO *)Vrp->OutputBuffer;
+        VideoPortZeroMemory(info, sizeof(*info));
+        if (ext->RebiosDetected && ext->NativeMode.Width > 0u) {
+            info->Width = ext->NativeMode.Width;
+            info->Height = ext->NativeMode.Height;
+            info->Pitch = ext->NativeMode.Pitch;
+            info->Bpp = ext->NativeMode.Bpp;
+            info->FrameBytes = ext->NativeMode.FrameBytes;
+            info->IsVirtual = (ext->CurrentMode != 0UL) ? 1UL : 0UL;
+            info->HasVirtual16 = ext->HasVirtual16 ? 1UL : 0UL;
+        }
+        sb->Information = sizeof(IGFX_NATIVE_MODE_INFO);
+        sb->Status = NO_ERROR;
         return TRUE;
     }
 

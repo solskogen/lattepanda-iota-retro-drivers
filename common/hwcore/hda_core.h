@@ -469,6 +469,7 @@ typedef struct hda_dev {
     int32_t   out_vol_l;
     int32_t   out_vol_r;
     uint8_t   out_mute;
+    uint8_t   soft_vol_enabled;
     int32_t   in_vol_l;
     int32_t   in_vol_r;
     uint8_t   in_mute;
@@ -522,13 +523,15 @@ uint32_t hda_stream_get_lpib(hda_dev_t *hda, const hda_stream_t *s);
 uint8_t  hda_stream_read_sts(hda_dev_t *hda, const hda_stream_t *s);
 void     hda_stream_ack_sts(hda_dev_t *hda, const hda_stream_t *s, uint8_t mask);
 
-/* Amp gain/mute helpers (Windows KS 1/65536 dB <-> HDA amp steps, 32-bit math only) */
+/* Amp gain/mute helpers (Windows KS 1/65536 dB <-> HDA steps / Q15, 32-bit math only) */
 void     hda_amp_get_ks_range(const hda_amp_ctl_t *amp,
                               int32_t *min_db, int32_t *max_db, uint32_t *step_db);
 uint8_t  hda_amp_ks_db_to_step(const hda_amp_ctl_t *amp, int32_t db_val);
 int32_t  hda_amp_step_to_ks_db(const hda_amp_ctl_t *amp, uint8_t step);
+uint16_t hda_ks_db_to_q15(int32_t db_val);
 
 /* High-level master output & capture volume/mute controls (channel: 0=L, 1=R, -1=both) */
+void     hda_set_soft_vol_mode(hda_dev_t *hda, uint8_t enable);
 void     hda_get_output_vol_range(const hda_dev_t *hda,
                                   int32_t *min_db, int32_t *max_db, uint32_t *step_db);
 void     hda_get_input_vol_range(const hda_dev_t *hda,

@@ -1019,10 +1019,14 @@ static void hda_apply_output_routing_and_mute(hda_dev_t *hda) {
         if (p->mute_amp.valid &&
             (!p->pin_mute_amp.valid || p->mute_amp.nid != p->pin_mute_amp.nid ||
              p->mute_amp.is_out != p->pin_mute_amp.is_out)) {
-            uint8_t step_l = hda_amp_ks_db_to_step(&p->mute_amp, hda->out_vol_l);
-            uint8_t step_r = hda_amp_ks_db_to_step(&p->mute_amp, hda->out_vol_r);
-            if (p->mute_amp.num_steps == 0) {
-                step_l = step_r = p->mute_amp.offset;
+            uint8_t step_l, step_r;
+            if (hda->soft_vol_enabled || p->mute_amp.num_steps == 0) {
+                uint8_t unity = (p->mute_amp.offset <= p->mute_amp.num_steps)
+                                ? p->mute_amp.offset : p->mute_amp.num_steps;
+                step_l = step_r = unity;
+            } else {
+                step_l = hda_amp_ks_db_to_step(&p->mute_amp, hda->out_vol_l);
+                step_r = hda_amp_ks_db_to_step(&p->mute_amp, hda->out_vol_r);
             }
             hda_write_amp(hda, &p->mute_amp, 1u, 0u, step_l, hda->out_mute);
             hda_write_amp(hda, &p->mute_amp, 0u, 1u, step_r, hda->out_mute);
@@ -2014,10 +2018,71 @@ void hda_stream_ack_sts(hda_dev_t *hda, const hda_stream_t *s, uint8_t mask) {
  * High-Level Volume & Mute Controls
  * ========================================================================= */
 
+/* Q15 linear gain table: 0.0 dB down to -96.0 dB in 0.5 dB steps */
+static const uint16_t g_hda_db_half_q15[193] = {
+    32768u, 30935u, 29205u, 27571u, 26029u, 24573u, 23198u, 21900u,
+    20675u, 19519u, 18427u, 17396u, 16423u, 15504u, 14637u, 13818u,
+    13045u, 12315u, 11627u, 10976u, 10362u,  9783u,  9235u,  8719u,
+     8231u,  7771u,  7336u,  6925u,  6538u,  6172u,  5827u,  5501u,
+     5193u,  4903u,  4629u,  4370u,  4125u,  3894u,  3677u,  3471u,
+     3277u,  3093u,  2920u,  2757u,  2603u,  2457u,  2320u,  2190u,
+     2068u,  1952u,  1843u,  1740u,  1642u,  1550u,  1464u,  1382u,
+     1305u,  1232u,  1163u,  1098u,  1036u,   978u,   924u,   872u,
+      823u,   777u,   734u,   693u,   654u,   617u,   583u,   550u,
+      519u,   490u,   463u,   437u,   413u,   389u,   368u,   347u,
+      328u,   309u,   292u,   276u,   260u,   246u,   232u,   219u,
+      207u,   195u,   184u,   174u,   164u,   155u,   146u,   138u,
+      130u,   123u,   116u,   110u,   104u,    98u,    92u,    87u,
+       82u,    78u,    73u,    69u,    65u,    62u,    58u,    55u,
+       52u,    49u,    46u,    44u,    41u,    39u,    37u,    35u,
+       33u,    31u,    29u,    28u,    26u,    25u,    23u,    22u,
+       21u,    20u,    18u,    17u,    16u,    16u,    15u,    14u,
+       13u,    12u,    12u,    11u,    10u,    10u,     9u,     9u,
+        8u,     8u,     7u,     7u,     7u,     6u,     6u,     6u,
+        5u,     5u,     5u,     4u,     4u,     4u,     4u,     3u,
+        3u,     3u,     3u,     3u,     3u,     2u,     2u,     2u,
+        2u,     2u,     2u,     2u,     2u,     2u,     1u,     1u,
+        1u,     1u,     1u,     1u,     1u,     1u,     1u,     1u,
+        1u,     1u,     1u,     1u,     1u,     1u,     1u,     1u,
+        0u
+};
+
+uint16_t hda_ks_db_to_q15(int32_t db_val) {
+    uint32_t atten, half_db;
+    if (db_val >= 0)
+        return 32768u;
+    if (db_val <= -96 * 65536)
+        return 0u;
+    atten = (uint32_t)(-db_val);
+    half_db = (atten + 16384u) >> 15;
+    if (half_db >= 192u)
+        return 0u;
+    return g_hda_db_half_q15[half_db];
+}
+
+void hda_set_soft_vol_mode(hda_dev_t *hda, uint8_t enable) {
+    if (!hda)
+        return;
+    hda->soft_vol_enabled = enable ? 1u : 0u;
+    if (hda->codec_found) {
+        hda_set_output_volume(hda, 0, hda->out_vol_l);
+        hda_set_output_volume(hda, 1, hda->out_vol_r);
+        hda_apply_output_routing_and_mute(hda);
+    }
+}
+
 void hda_get_output_vol_range(const hda_dev_t *hda,
                               int32_t *min_db, int32_t *max_db, uint32_t *step_db) {
-    const hda_amp_ctl_t *amp = (hda->num_out_paths > 0) ? &hda->out_paths[0].vol_amp : NULL;
-    hda_amp_get_ks_range(amp, min_db, max_db, step_db);
+    if (hda && hda->soft_vol_enabled) {
+        if (min_db)  *min_db  = -64 * 65536;
+        if (max_db)  *max_db  = 0;
+        if (step_db) *step_db = 32768u; /* 0.5 dB */
+        return;
+    }
+    {
+        const hda_amp_ctl_t *amp = (hda->num_out_paths > 0) ? &hda->out_paths[0].vol_amp : NULL;
+        hda_amp_get_ks_range(amp, min_db, max_db, step_db);
+    }
 }
 
 void hda_get_input_vol_range(const hda_dev_t *hda,
@@ -2040,14 +2105,16 @@ int hda_set_output_volume(hda_dev_t *hda, int channel, int32_t db_val) {
 
     for (i = 0; i < hda->num_out_paths; i++) {
         const hda_amp_ctl_t *amp = &hda->out_paths[i].vol_amp;
+        uint8_t unity;
         if (!amp->valid)
             continue;
+        unity = (amp->offset <= amp->num_steps) ? amp->offset : amp->num_steps;
         if (channel <= 0) {
-            uint8_t step = hda_amp_ks_db_to_step(amp, hda->out_vol_l);
+            uint8_t step = hda->soft_vol_enabled ? unity : hda_amp_ks_db_to_step(amp, hda->out_vol_l);
             hda_write_amp(hda, amp, 1u, 0u, step, hda->out_mute);
         }
         if (channel != 0) {
-            uint8_t step = hda_amp_ks_db_to_step(amp, hda->out_vol_r);
+            uint8_t step = hda->soft_vol_enabled ? unity : hda_amp_ks_db_to_step(amp, hda->out_vol_r);
             hda_write_amp(hda, amp, 0u, 1u, step, hda->out_mute);
         }
     }

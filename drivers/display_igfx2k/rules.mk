@@ -36,11 +36,14 @@ $(DIST2K)/igfx2k.sys: drivers/display_igfx2k/igfx2k.c common/rebios_mtrr.h $(CRT
 	$(PYTHON) tools/pe_fixup.py --win2k $@
 
 $(DIST2K)/igfx2kd.dll: drivers/display_igfx2k/igfx2kd.c \
+                       drivers/display_igfx2k/igfx_d3d_rast.c \
+                       drivers/display_igfx2k/igfx_d3d_rast.h \
                        drivers/display_igfx2k/inc/ddrawint.h \
                        drivers/display_igfx2k/inc/d3dnthal.h \
                        $(CRT_OBJ) tools/pe_fixup.py | dirs2k
-	$(CC) $(CFLAGS_DDK2K_DLL) -c $< -o $(BUILD2K)/igfx2kd.o
-	$(CC) $(LDFLAGS_GDI2K) $(BUILD2K)/igfx2kd.o $(CRT_OBJ) -lwin32k -o $@
+	$(CC) $(CFLAGS_DDK2K_DLL) -c drivers/display_igfx2k/igfx2kd.c -o $(BUILD2K)/igfx2kd.o
+	$(CC) $(CFLAGS_DDK2K_DLL) -c drivers/display_igfx2k/igfx_d3d_rast.c -o $(BUILD2K)/igfx_d3d_rast.o
+	$(CC) $(LDFLAGS_GDI2K) $(BUILD2K)/igfx2kd.o $(BUILD2K)/igfx_d3d_rast.o $(CRT_OBJ) -lwin32k -o $@
 	$(PYTHON) tools/pe_fixup.py --win2k --native-dll $@
 
 $(DISTXP64)/igfx2k.sys: drivers/display_igfx2k/igfx2k.c common/rebios_mtrr.h $(VIDEOPRT_LIB_XP64) $(CRT_OBJ_XP64) tools/pe_fixup.py | dirsxp64
@@ -49,9 +52,12 @@ $(DISTXP64)/igfx2k.sys: drivers/display_igfx2k/igfx2k.c common/rebios_mtrr.h $(V
 	$(PYTHON) tools/pe_fixup.py --winxp64 $@
 
 $(DISTXP64)/igfx2kd.dll: drivers/display_igfx2k/igfx2kd.c \
+                         drivers/display_igfx2k/igfx_d3d_rast.c \
+                         drivers/display_igfx2k/igfx_d3d_rast.h \
                          drivers/display_igfx2k/inc/ddrawint.h \
                          drivers/display_igfx2k/inc/d3dnthal.h \
                          $(WIN32K_LIB_XP64) $(CRT_OBJ_XP64) tools/pe_fixup.py | dirsxp64
-	$(CC64) $(CFLAGS_DDKXP64_DLL) -c $< -o $(BUILDXP64)/igfx2kd.o
-	$(CC64) $(LDFLAGS_GDIXP64) $(BUILDXP64)/igfx2kd.o $(CRT_OBJ_XP64) -lwin32k -o $@
+	$(CC64) $(CFLAGS_DDKXP64_DLL) -c drivers/display_igfx2k/igfx2kd.c -o $(BUILDXP64)/igfx2kd.o
+	$(CC64) $(CFLAGS_DDKXP64_DLL) -c drivers/display_igfx2k/igfx_d3d_rast.c -o $(BUILDXP64)/igfx_d3d_rast.o
+	$(CC64) $(LDFLAGS_GDIXP64) $(BUILDXP64)/igfx2kd.o $(BUILDXP64)/igfx_d3d_rast.o $(CRT_OBJ_XP64) -lwin32k -o $@
 	$(PYTHON) tools/pe_fixup.py --winxp64 --native-dll $@
