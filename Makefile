@@ -110,7 +110,7 @@ DIST_INFS     := $(addprefix $(DIST)/,$(notdir $(INF_SRCS)))
 DIST_INFS2K   := $(addprefix $(DIST2K)/,$(notdir $(INF_SRCS2K)))
 DIST_INFSXP64 := $(addprefix $(DISTXP64)/,$(notdir $(INF_SRCSXP64)))
 
-.PHONY: all win98 win2k winxp64 verify verify-win2k verify-winxp64 clean dirs dirs2k dirsxp64 infs infs2k infsxp64 qemu-tests
+.PHONY: all win98 win2k winxp64 verify verify-win2k verify-winxp64 clean dirs dirs2k dirsxp64 infs infs2k infsxp64 host-tests qemu-tests
 
 all: win98 win2k winxp64
 
@@ -240,6 +240,17 @@ verify-win2k: $(TARGETS2K) $(DIST_INFS2K) $(INSTALLER2K)
 
 verify-winxp64: $(TARGETSXP64) $(DIST_INFSXP64) $(INSTALLERXP64)
 	$(PYTHON) tools/verify_winxp64.py $(DISTXP64)
+
+HOST_CC     ?= gcc
+HOST_CFLAGS := -O2 -g -Wall -Wextra -Werror -fsanitize=address,undefined
+
+host-tests: $(BUILD2K)/igfx_d3d_rast.o $(BUILDXP64)/igfx_d3d_rast.o
+	@mkdir -p $(BUILD)/host_tests
+	$(HOST_CC) $(HOST_CFLAGS) -Idrivers/display_igfx2k tests/host/test_d3d_rast.c drivers/display_igfx2k/igfx_d3d_rast.c -o $(BUILD)/host_tests/test_d3d_rast
+	$(BUILD)/host_tests/test_d3d_rast
+	$(HOST_CC) $(HOST_CFLAGS) -Icommon tests/host/test_rebios_mtrr.c -o $(BUILD)/host_tests/test_rebios_mtrr
+	$(BUILD)/host_tests/test_rebios_mtrr
+	$(PYTHON) tools/verify_abi.py
 
 # Bare-metal hardware-core tests in QEMU (no Windows needed)
 qemu-tests:

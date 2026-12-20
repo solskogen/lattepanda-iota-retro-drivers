@@ -39,7 +39,7 @@ typedef struct _rebios_mtrr_plan_t
 
 static __inline unsigned long rebios_mtrr_mask_to_size(unsigned long mask_lo)
 {
-	return 0UL - (mask_lo & 0xFFFFF000UL);
+	return (0UL - (mask_lo & 0xFFFFF000UL)) & 0xFFFFFFFFUL;
 }
 
 static __inline unsigned long rebios_mtrr_size_to_mask_lo(unsigned long size)
@@ -77,23 +77,27 @@ static int rebios_mtrr_append_range(
 	rebios_mtrr_plan_t *p,
 	unsigned long max_cnt)
 {
-	unsigned long cur = start;
+	unsigned long cur = start & 0xFFFFFFFFUL;
+	end &= 0xFFFFFFFFUL;
 
-	if (start == end)
+	if (cur == end)
 	{
 		return 1;
 	}
-	if (end != 0UL && end < start)
+	if (end != 0UL && end < cur)
 	{
 		return 0;
 	}
 	for (;;)
 	{
-		unsigned long rem = (end == 0UL) ? (0UL - cur) : (end - cur);
 		unsigned long blk = 0x80000000UL;
-		while (blk > rem || (cur & (blk - 1UL)) != 0UL)
+		if (!(end == 0UL && cur == 0UL))
 		{
-			blk >>= 1;
+			unsigned long rem = (end == 0UL) ? (((~cur) & 0xFFFFFFFFUL) + 1UL) : (end - cur);
+			while (blk > rem || (cur & (blk - 1UL)) != 0UL)
+			{
+				blk >>= 1;
+			}
 		}
 		if (blk < 0x1000UL || p->count >= max_cnt)
 		{
@@ -105,7 +109,7 @@ static int rebios_mtrr_append_range(
 		p->size_hi[p->count] = 0UL;
 		p->type[p->count] = type;
 		p->count++;
-		cur += blk;
+		cur = (cur + blk) & 0xFFFFFFFFUL;
 		if (end == 0UL)
 		{
 			if (cur == 0UL) break;
@@ -137,7 +141,7 @@ static int rebios_mtrr_append_high_wb(
 	cur = 1UL;
 	while (cur < high_end_4g)
 	{
-		unsigned long blk = cur & (0UL - cur);
+		unsigned long blk = cur & (((~cur) & 0xFFFFFFFFUL) + 1UL);
 		while (blk > 1UL && (cur | (blk - 1UL)) > phys_mask_hi)
 		{
 			blk >>= 1;
@@ -152,11 +156,11 @@ static int rebios_mtrr_append_high_wb(
 		p->size_hi[p->count] = blk;
 		p->type[p->count] = REBIOS_MTRR_TYPE_WB;
 		p->count++;
-		if (cur + blk <= cur)
+		if (((cur + blk) & 0xFFFFFFFFUL) <= cur)
 		{
 			break;
 		}
-		cur += blk;
+		cur = (cur + blk) & 0xFFFFFFFFUL;
 	}
 	return 1;
 }
@@ -179,11 +183,11 @@ static int rebios_mtrr_solve_ex(
 	{
 		return 0;
 	}
-	if (fb_base > (0xFFFFFFFFUL - cov) && (fb_base + cov) != 0UL)
+	fb_end = (fb_base + cov) & 0xFFFFFFFFUL;
+	if (fb_base > (0xFFFFFFFFUL - cov) && fb_end != 0UL)
 	{
 		return 0;
 	}
-	fb_end = fb_base + cov;
 
 	/* Priority 1 (Plan 3): Subtractive hole-splitting with DEF_TYPE = WB.
 	 * Preserves ReBIOS's WB default for all RAM >= 4 GiB with zero extra MTRRs. */
@@ -211,7 +215,7 @@ static int rebios_mtrr_solve_ex(
 	/* Priority 2 (Plan 2): Additive WB [0, wb_top) + subtractive UC [tolud, wb_top) + WC [fb_base, fb_end) + high WB, DEF_TYPE = UC */
 	for (align = 0x01000000UL; align <= 0x40000000UL; align <<= 1)
 	{
-		unsigned long wb_top = (tolud + (align - 1UL)) & ~(align - 1UL);
+		unsigned long wb_top = ((tolud + (align - 1UL)) & ~(align - 1UL)) & 0xFFFFFFFFUL;
 		if (wb_top > tolud && wb_top <= fb_base)
 		{
 			cand.count = 0UL;

@@ -100,6 +100,7 @@ make -j4          # Build all three packs (win98, win2k, winxp64) and run static
 make win98        # Build Windows 98 pack only
 make win2k        # Build Windows 2000 SP4 / XP x86 pack only
 make winxp64      # Build Windows XP x64 pack only
+make host-tests   # Run host ASan+UBSan, ABI, FP-safety, and stack-frame tests
 make qemu-tests   # Run bare-metal QEMU hardware-core tests (10/10)
 ```
 

@@ -946,17 +946,18 @@ void igfx_d3d_clear(
     uint32_t i, nativeFill = 0U, zFill = 0U, zMask = 0U;
     int doColor, doZ;
 
-    if (!st || !rt || !rt->pvBits) {
-        return;
-    }
-    igfx_clip_bounds(st, rt, &vpL, &vpT, &vpR, &vpB);
-    if (vpL >= vpR || vpT >= vpB) {
+    if (!st) {
         return;
     }
 
-    doColor = ((flags & R_D3DCLEAR_TARGET) != 0U);
+    doColor = ((flags & R_D3DCLEAR_TARGET) != 0U) && rt && rt->pvBits;
     doZ = ((flags & R_D3DCLEAR_ZBUFFER) != 0U) && zb && zb->pvBits;
     if (!doColor && !doZ) {
+        return;
+    }
+
+    igfx_clip_bounds(st, (rt && rt->pvBits) ? rt : zb, &vpL, &vpT, &vpR, &vpB);
+    if (vpL >= vpR || vpT >= vpB) {
         return;
     }
 
