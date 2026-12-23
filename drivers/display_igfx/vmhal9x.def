@@ -1,3 +1,0 @@
-LIBRARY vmhal9x.dll
-EXPORTS
-    DriverInit
